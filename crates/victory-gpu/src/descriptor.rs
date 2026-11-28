@@ -1559,7 +1559,54 @@ fn view_generation_set(i: u32, generation: u32) {
 }
 
 /// Entries of the per-thread cache of [`view_at`] (direct-mapped by entry).
-const VIEW_CACHE_SLOTS: usize = 1024;
+const VIEW_CACHE_SLOTS: usize = 8192;
+
+thread_local! {
+    /// The shapes of placed views this thread read ([`Views::shapes`]), by
+    /// their number. A shape never changes or goes once it has a number, so
+    /// what is here stays true. Every placed view a draw read took the
+    /// [`VIEWS`] read lock for its shape: with the misses of [`VIEW_CACHED`]
+    /// (one read in nine with 1,024 entries) 5.9 ms a frame of the
+    /// translating threads in the lock's own code and 5.4 waiting for it
+    /// (profile p10, the boat).
+    static SHAPES_SEEN: std::cell::RefCell<Vec<Option<Shape>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether [`view_at`] reads the shapes of placed views from
+/// [`SHAPES_SEEN`] (`VICTORY_SHAPE_CACHE=0`: under the lock, as before).
+fn shape_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHAPE_CACHE").is_none_or(|v| v != "0"))
+}
+
+/// The view of placed memory the record words name ([`placed_words`]).
+fn placed_at(i: u32, generation: u32) -> Option<View> {
+    if !shape_cache() {
+        return views_read().placed_of(i, generation);
+    }
+    let payload = payload(i, generation);
+    let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let number = (payload >> PLACED_ADDRESS_BITS) as usize;
+    let seen = SHAPES_SEEN.with_borrow(|s| s.get(number).copied().flatten());
+    let (unordered, resource, rest) = match seen {
+        Some(shape) => shape,
+        None => {
+            let shape = *views_read().shapes.get(number)?;
+            SHAPES_SEEN.with_borrow_mut(|s| {
+                if s.len() <= number {
+                    s.resize(number + 1, None);
+                }
+                s[number] = Some(shape);
+            });
+            shape
+        }
+    };
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    Some(View::Placed(unordered, resource, desc))
+}
 
 thread_local! {
     /// Table entries [`view_at`] read on this thread: (entry, generation,
@@ -1664,7 +1711,7 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             found
         }
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => views_read().placed_of(i, generation),
+        PLACED => placed_at(i, generation),
         _ => None,
     }
 }

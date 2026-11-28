@@ -1271,6 +1271,10 @@ struct Hosted {
     /// The host copy (and twin) once made. Taken out again only by
     /// [`let_go_idle`] and when the title releases the resource.
     made: std::sync::Mutex<Option<Made>>,
+    /// Which making `made` holds: a number of its own for each host copy
+    /// made ([`MADE_SERIAL`]), 0 while there is none or while one may be
+    /// taken out. Read without the lock by [`hosted_seen`].
+    serial: std::sync::atomic::AtomicU64,
     /// The state and clear value the title created the texture with.
     state: u32,
     clear: Option<[u32; 5]>,
@@ -1501,6 +1505,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     crate::texture::unstage(this);
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
+    r.host.serial.store(0, std::sync::atomic::Ordering::SeqCst);
     if let Some(old) = made.take() {
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
@@ -1577,9 +1582,40 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one(&r.desc) {
         return None;
     }
+    // What this thread found for it before, if the table is as it was
+    // (`VICTORY_ALIAS_QUICK=0`: asked under the lock each time, as before:
+    // every placed texture a draw reads comes by here, 1.4 ms a frame of
+    // the translating threads in the lock's code and 1.3 waiting, p10).
+    static QUICK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let quick = *QUICK.get_or_init(|| std::env::var_os("VICTORY_ALIAS_QUICK").is_none_or(|v| v != "0"));
+    let changed = TARGETS_CHANGED.load(std::sync::atomic::Ordering::SeqCst);
+    let key = (this as usize, r.data() as u64);
+    if quick {
+        let seen = ALIAS_SEEN.with_borrow(|c| {
+            c.get(hosted_slot(key.0)).filter(|e| (e.0, e.1) == key && e.2 == changed).map(|e| e.3)
+        });
+        if let Some(other) = seen {
+            return (other != 0).then_some(other as This);
+        }
+    }
+    let remember = |other: Option<This>| {
+        if quick {
+            ALIAS_SEEN.with_borrow_mut(|c| {
+                if c.is_empty() {
+                    c.resize(HOSTED_SEEN_SLOTS, (0, 0, 0, 0));
+                }
+                c[hosted_slot(key.0)] = (key.0, key.1, changed, other.map_or(0, |o| o as usize));
+            });
+        }
+        other
+    };
     // Under the table's lock: a texture leaves it before it is freed.
     let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let other = *targets.get(&(r.data() as u64))? as This;
+    let Some(&other) = targets.get(&(r.data() as u64)) else {
+        drop(targets);
+        return remember(None);
+    };
+    let other = other as This;
     let o = resource(other);
     const DEPTH: u32 = 0x2;
     let same = one(&o.desc)
@@ -1615,7 +1651,20 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
             );
         }
     }
-    same.then_some(other)
+    drop(targets);
+    remember(same.then_some(other))
+}
+
+/// How often [`TARGETS_AT`] changed (under its lock, before the change).
+#[cfg(windows)]
+static TARGETS_CHANGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(windows)]
+thread_local! {
+    /// What [`alias_of`] found on this thread: the placed texture, its
+    /// memory, the count of [`TARGETS_CHANGED`] then, and the texture found
+    /// (0: none).
+    static ALIAS_SEEN: std::cell::RefCell<Vec<(usize, u64, u64, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Whether host copies are made on first use. On by default;
@@ -1665,6 +1714,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     let r = resource(this);
     if r.desc.dimension == BUFFER {
         return None;
+    }
+    let seen = hosted_quick();
+    if seen && let Some(made) = hosted_seen(this, r) {
+        return Some(made);
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     if made.is_none() {
@@ -1777,6 +1830,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), twin));
+        r.host.serial.store(MADE_SERIAL.fetch_add(1, Relaxed), std::sync::atomic::Ordering::SeqCst);
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
@@ -1785,7 +1839,92 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     if r.host.used.load(Relaxed) != now {
         r.host.used.store(now, Relaxed);
     }
+    if seen && let Some((host, twin)) = made.as_ref() {
+        // (Under the lock: the number is this copy's.)
+        let serial = r.host.serial.load(std::sync::atomic::Ordering::SeqCst);
+        if serial != 0 {
+            let entry = (this as usize, serial, std::sync::Arc::downgrade(host), twin.as_ref().map(std::sync::Arc::downgrade));
+            HOSTED_SEEN.with_borrow_mut(|c| {
+                if c.is_empty() {
+                    c.resize_with(HOSTED_SEEN_SLOTS, || None);
+                }
+                c[hosted_slot(this as usize)] = Some(entry);
+            });
+        }
+    }
     made.clone()
+}
+
+/// The number the next host copy made gets ([`Hosted::serial`]).
+#[cfg(windows)]
+static MADE_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Whether [`hosted`] gives a thread the host copy it was given before
+/// without the texture's lock (`VICTORY_HOSTED_QUICK=0`: under the lock, as
+/// before). Every texture a draw reads or a list moves to another state is
+/// asked for here, the frame's targets by all translating threads at once:
+/// 3.2 ms a frame of them in the lock's own code and 3.0 waiting for it
+/// (profile p10, the boat).
+#[cfg(windows)]
+fn hosted_quick() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HOSTED_QUICK").is_none_or(|v| v != "0"))
+}
+
+#[cfg(windows)]
+const HOSTED_SEEN_SLOTS: usize = 1024;
+
+#[cfg(windows)]
+fn hosted_slot(this: usize) -> usize {
+    (this.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) % HOSTED_SEEN_SLOTS
+}
+
+#[cfg(windows)]
+type HostedSeen = (usize, u64, std::sync::Weak<HostTexture>, Option<std::sync::Weak<Twin>>);
+
+#[cfg(windows)]
+thread_local! {
+    /// The host copies [`hosted`] gave this thread: the title texture, the
+    /// copy's number ([`Hosted::serial`]) and the copy with its twin, not
+    /// held.
+    static HOSTED_SEEN: std::cell::RefCell<Vec<Option<HostedSeen>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The host copy of `this` this thread was given before, if it is still the
+/// texture's.
+///
+/// Whoever takes a copy out sets the number to 0 first, under the lock, and
+/// only then looks whether anything but the texture holds the copy
+/// (`let_go_idle`). Here the copy is taken hold of first and the number read
+/// again after: if it is still the same, the taker has not set it yet and
+/// finds this hold; if it is not, the hold is dropped and the lock asked.
+#[cfg(windows)]
+fn hosted_seen(this: This, r: &Resource) -> Option<Made> {
+    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+    let serial = r.host.serial.load(SeqCst);
+    if serial == 0 {
+        return None;
+    }
+    let made = HOSTED_SEEN.with_borrow(|c| {
+        let (at, number, host, twin) = c.get(hosted_slot(this as usize))?.as_ref()?;
+        if *at != this as usize || *number != serial {
+            return None;
+        }
+        let twin = match twin {
+            Some(twin) => Some(twin.upgrade()?),
+            None => None,
+        };
+        Some((host.upgrade()?, twin))
+    })?;
+    std::sync::atomic::fence(SeqCst);
+    if r.host.serial.load(SeqCst) != serial {
+        return None;
+    }
+    let now = crate::host::moment();
+    if r.host.used.load(Relaxed) != now {
+        r.host.used.store(now, Relaxed);
+    }
+    Some(made)
 }
 
 /// The host copy of title texture `this` if it is made, without making it
@@ -2245,11 +2384,18 @@ pub(crate) fn let_go_idle() {
         }
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            // No thread takes the copy without the lock from here on
+            // ([`hosted_seen`]): one that did before is counted below.
+            let serial = r.host.serial.swap(0, std::sync::atomic::Ordering::SeqCst);
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             let idle = made.as_ref().is_some_and(|(host, _)| {
                 crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
+            if !idle {
+                r.host.serial.store(serial, std::sync::atomic::Ordering::SeqCst);
+            }
             if idle {
                 // Under the lock: the next use must not find the staging
                 // state of the texture let go (it says "uploaded").
@@ -2836,6 +2982,7 @@ fn hand_out_resource(
         #[cfg(windows)]
         host: Hosted {
             made: std::sync::Mutex::new(None),
+            serial: std::sync::atomic::AtomicU64::new(0),
             state,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
@@ -2855,10 +3002,14 @@ fn hand_out_resource(
         textures().insert(at);
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
-            TARGETS_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(resource.data() as u64, at);
+            let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+            TARGETS_CHANGED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            targets.insert(resource.data() as u64, at);
+            drop(targets);
+        } else {
+            // (A new texture at an address one was at before: what threads
+            // remember of that one is not of this, `alias_of`.)
+            TARGETS_CHANGED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         if !lazy() {
             let _ = hosted(at as This, true);
@@ -2884,6 +3035,7 @@ impl Drop for Resource {
             textures().remove(&address);
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+                TARGETS_CHANGED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let at = self.data() as u64;
                 if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
                     targets.remove(&at);
