@@ -466,6 +466,14 @@ pub(crate) struct State {
     /// ([`direct_once`]): the list's epoch then, and whether a view of the
     /// tested depth target was among them.
     direct_ready: std::collections::HashMap<u64, (u64, bool)>,
+    /// The views of tables read in place that this list has brought up to
+    /// date for a shader that reads them, by a hash of the record's words
+    /// and the tested depth target ([`entry_once`]): the list's epoch then,
+    /// and whether the view was of that depth target.
+    entry_ready: std::collections::HashMap<u64, (u64, bool), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// The keys of `entry_ready` written by the draw being bound: they get
+    /// the epoch the list has when all its tables are gone through.
+    entry_done: Vec<u64>,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -560,6 +568,8 @@ impl State {
         }
         self.fresh_tables.clear();
         self.direct_ready.clear();
+        self.entry_ready.clear();
+        self.entry_done.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -3579,8 +3589,8 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
-        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
         let handle = table + u64::from(u.table_offset_dwords) * 4;
@@ -3591,7 +3601,48 @@ impl State {
             return;
         };
         if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u.kind, &view);
+            // What the view shows was brought up to date in this list for a
+            // shader that reads it, and nothing changed in the list since:
+            // not again ([`entry_once`]). The host slot is made either way
+            // (`mirror` above): the title has the table at a new address for
+            // every draw, the views in it are the same few.
+            let key = (u.kind == ResourceType::Srv && entry_once() && ready_once()).then(|| {
+                // SAFETY: a descriptor slot in title memory, which `mirror`
+                // read just now.
+                let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                let tested = TESTED_DEPTH.get().0;
+                let mut h = RecordHash::default();
+                h.add(words);
+                h.add([tested as u32, (tested >> 32) as u32, u32::from(compute)]);
+                h.0
+            });
+            let known = key.and_then(|key| self.entry_ready.get(&key).copied()).filter(|known| known.0 == list.epoch());
+            #[cfg(feature = "diagnostics")]
+            if key.is_some() {
+                ENTRY_ONCE[usize::from(known.is_some())].fetch_add(1, Ordering::Relaxed);
+            }
+            match (key, known) {
+                (_, Some((_, depth))) => {
+                    if depth {
+                        let tested = TESTED_DEPTH.get();
+                        TESTED_DEPTH.set((tested.0, true));
+                    }
+                }
+                (Some(key), None) => {
+                    let before = TESTED_DEPTH.get();
+                    TESTED_DEPTH.set((before.0, false));
+                    readable(list, u.kind, &view);
+                    let depth = TESTED_DEPTH.get().1;
+                    TESTED_DEPTH.set((before.0, before.1 || depth));
+                    if self.entry_ready.len() >= 16384 {
+                        self.entry_ready.clear();
+                        self.entry_done.clear();
+                    }
+                    self.entry_ready.insert(key, (list.epoch(), depth));
+                    self.entry_done.push(key);
+                }
+                (None, None) => readable(list, u.kind, &view),
+            }
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
@@ -3819,6 +3870,17 @@ impl State {
                         continue;
                     }
                     self.table_entry(list, u, compute);
+                }
+            }
+            // What the entries gone through changed in the list themselves
+            // they need not do again: theirs is the epoch as it is now (as
+            // the tables' below).
+            if !self.entry_done.is_empty() {
+                let now = list.epoch();
+                for key in self.entry_done.drain(..) {
+                    if let Some(ready) = self.entry_ready.get_mut(&key) {
+                        ready.0 = now;
+                    }
                 }
             }
             if let Some(key) = direct_key {
@@ -5055,7 +5117,8 @@ fn apart_text(f: f64) -> String {
     let [looked, known, moved] = std::array::from_fn(|i| DIRECT_ONCE[i].swap(0, Ordering::Relaxed) as f64 / f);
     let [by_list, by_list_first] =
         std::array::from_fn(|i| crate::descriptor::host::KEEP_BY_LIST[i].swap(0, Ordering::Relaxed) as f64 / f);
-    let direct = format!("draws' tables read in place: {looked:.0} looked through ({moved:.0} of them seen before, the list's epoch moved), {known:.0} found up to date (VICTORY_DIRECT_ONCE); dynamic slots whose resource their list keeps {by_list:.0}, {by_list_first:.0} of them the list's first of it (VICTORY_KEEP_BY_LIST)");
+    let [entries, entries_known] = std::array::from_fn(|i| ENTRY_ONCE[i].swap(0, Ordering::Relaxed) as f64 / f);
+    let direct = format!("draws' tables read in place: {looked:.0} looked through ({moved:.0} of them seen before, the list's epoch moved), {known:.0} found up to date (VICTORY_DIRECT_ONCE); their entries: {entries:.0} brought up to date, {entries_known:.0} found so in the list (VICTORY_ENTRY_ONCE); dynamic slots whose resource their list keeps {by_list:.0}, {by_list_first:.0} of them the list's first of it (VICTORY_KEEP_BY_LIST)");
     if !victory_shader::emit::table_cbvs_apart() {
         return format!("{direct}; constant buffers apart: off");
     }
@@ -5166,6 +5229,29 @@ fn direct_once() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_DIRECT_ONCE").is_none_or(|v| v != "0"))
 }
+
+/// Whether a view of a table read in place that the list has brought up to
+/// date already, for a shader that reads it, is left at that while nothing
+/// in the list changes (`VICTORY_ENTRY_ONCE=0`: every entry of a table not
+/// seen before is brought up to date again, as before).
+///
+/// [`direct_once`] knows a draw's tables only as a whole: where they are,
+/// what all their entries hold and who reads. The title has a draw's tables
+/// at new addresses every time, so 1,066 of 3,621 draws a frame went through
+/// all their entries (profile p13, the boat), and each entry looked up its
+/// buffer's copy, its texture's host copy and state again: 21 ms a frame of
+/// the translating threads, against 5 for the tables made afresh, whose
+/// views the list knows one by one (`slot_afresh`).
+fn entry_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ENTRY_ONCE").is_none_or(|v| v != "0"))
+}
+
+/// Diagnostics: entries of tables read in place asked about
+/// ([`entry_once`]), by whether they were found brought up to date, since
+/// the last line.
+#[cfg(feature = "diagnostics")]
+static ENTRY_ONCE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 /// Diagnostics: draws whose tables read in place were looked through, and
 /// those found brought up to date ([`direct_once`]), since the last line.

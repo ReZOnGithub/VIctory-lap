@@ -6885,6 +6885,65 @@ fn exact_pool() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_POOL").is_none_or(|v| v != "0"))
 }
 
+/// Whether [`exact`] gives a thread the copy it was given before for the
+/// same view without the map's lock (`VICTORY_EXACT_QUICK=0`: under the
+/// lock, as before). Some 2,400 views a frame ask at the boat, each two or
+/// three times (the copy to refresh, the view to make, its number), 410 of
+/// them new: 1.7 ms a frame of the translating threads under the lock and
+/// 3.4 waiting for it (profile p13).
+fn exact_quick() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_QUICK").is_none_or(|v| v != "0"))
+}
+
+/// How often [`EXACT`] was about to lose entries (under its lock, before
+/// it looked which are held by nothing else).
+static EXACT_CHANGED: AtomicU64 = AtomicU64::new(1);
+
+/// A view's start and bytes, the count of [`EXACT_CHANGED`] its copy was
+/// given at, and the copy.
+type ExactSeen = (u64, u64, u64, std::sync::Weak<Shadow>);
+
+thread_local! {
+    /// The copies [`exact`] gave this thread ([`exact_quick`]).
+    static EXACT_SEEN: std::cell::RefCell<Vec<ExactSeen>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// What this thread was given for the view before, if the map lost nothing
+/// since: the hold is taken first and the count read again after, as
+/// [`found`] does (whoever takes copies out raises the count first, and
+/// then finds this hold).
+fn exact_seen(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    let changed = EXACT_CHANGED.load(Ordering::SeqCst);
+    let shadow = EXACT_SEEN.with_borrow(|seen| {
+        let (a, l, at, shadow) = seen.get(found_at(address, len))?;
+        ((*a, *l, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
+    })?;
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if EXACT_CHANGED.load(Ordering::SeqCst) != changed {
+        return None;
+    }
+    let now = crate::host::moment();
+    if shadow.used.load(Ordering::Relaxed) != now {
+        shadow.used.store(now, Ordering::Relaxed);
+    }
+    Some(shadow)
+}
+
+/// Remembers a copy [`exact`] gives, under the map's lock.
+fn exact_remember(address: u64, len: u64, shadow: &Arc<Shadow>) {
+    if !exact_quick() {
+        return;
+    }
+    let changed = EXACT_CHANGED.load(Ordering::SeqCst);
+    EXACT_SEEN.with_borrow_mut(|seen| {
+        if seen.is_empty() {
+            seen.resize_with(FOUND_MOST, || (0, 0, 0, std::sync::Weak::new()));
+        }
+        seen[found_at(address, len)] = (address, len, changed, Arc::downgrade(shadow));
+    });
+}
+
 /// A copy of the title memory `[address, address + len)` that starts at
 /// `address` itself: for a buffer view whose bytes do not start on an
 /// element of the copy its buffer has (`descriptor/host.rs` `view_home`).
@@ -6912,6 +6971,11 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         return None;
     }
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
+    if exact_quick()
+        && let Some(shadow) = exact_seen(address, len)
+    {
+        return Some(shadow);
+    }
     /// The map's size at which idle copies are looked for next: twice what
     /// was left the last time, so that a map of copies all still held is not
     /// gone through whole at every new view (profile bp2 / timeline bt2 on an
@@ -6925,9 +6989,13 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         if let Some((shadow, used)) = map.get_mut(&(address, len)) {
             *used = now;
             shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+            exact_remember(address, len, shadow);
             return Some(shadow.clone());
         }
         if map.len() >= PRUNE_AT.load(Ordering::Relaxed) {
+            // (What threads remember is of before: [`exact_seen`].)
+            EXACT_CHANGED.fetch_add(1, Ordering::SeqCst);
+            std::sync::atomic::fence(Ordering::SeqCst);
             // Held by the map alone (no list), its buffer by the copy alone (no
             // slot shows it), and not asked for lately.
             // Taken out under the lock, dropped after it: each drop frees a
@@ -6990,10 +7058,12 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // Another thread made the same meanwhile: theirs, ours goes.
     if let Some((shadow, used)) = map.get_mut(&(address, len)) {
         *used = now;
+        exact_remember(address, len, shadow);
         return Some(shadow.clone());
     }
     let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
     map.insert((address, len), (shadow.clone(), now));
+    exact_remember(address, len, &shadow);
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
     Some(shadow)
