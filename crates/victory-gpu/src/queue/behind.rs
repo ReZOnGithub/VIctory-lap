@@ -627,7 +627,9 @@ impl Work for Job {
         let Job::Lists(queue, recordings) = self else {
             return vec![self];
         };
-        let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
+        // (A recording translated in parts has a list of ours for each,
+        // in their order: `crate::list::thin`'s split.)
+        let lists: Vec<This> = recordings.iter().flat_map(|r| r.backs()).collect();
         let jobs = jobs_of(queue as This, &lists);
         // It stood for one submission not begun.
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;

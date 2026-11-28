@@ -1148,6 +1148,13 @@ fn frame_ends() {
             crate::cores::settle();
         }
     }
+    {
+        let now = u8::from(crate::ab::pick("VICTORY_BOOST_NONE") == Some(true)) | u8::from(crate::ab::pick("VICTORY_BOOST_LISTS") == Some(true)) << 1;
+        static WAS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        if WAS.swap(now, std::sync::atomic::Ordering::Relaxed) != now {
+            crate::cores::settle_boost();
+        }
+    }
     if let Some(on) = crate::ab::pick("VICTORY_CACHE_CORES") {
         static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if WAS.swap(on, std::sync::atomic::Ordering::Relaxed) != on {

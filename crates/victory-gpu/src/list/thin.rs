@@ -66,6 +66,11 @@ pub(super) struct Front {
     words: Vec<u64>,
     closed: bool,
     submitted: bool,
+    /// With [`split`]: what the title has set so far in the words handed
+    /// over ([`forward`]), the state a part begun now would begin with.
+    forward: Option<Box<crate::draw::State>>,
+    /// Streams handed over to the recording's last part.
+    handed: usize,
 }
 
 impl Drop for Front {
@@ -92,6 +97,8 @@ impl Front {
         self.recording = Some(Arc::new(Recording::new(kind)));
         self.closed = false;
         self.submitted = false;
+        self.forward = split_may().then(Box::default);
+        self.handed = 0;
         self.put(RESET, &[pipeline as u64]);
     }
 
@@ -139,22 +146,47 @@ impl Front {
         let words = std::mem::replace(&mut self.words, fresh);
         recording.words.fetch_add(words.len() as u64, Relaxed);
         CHUNKS.fetch_add(1, Relaxed);
-        let schedule = {
+        // What the title set in these words, for a part that begins behind
+        // them ([`split`]).
+        if let Some(state) = &mut self.forward {
+            forward(state, &words);
+        }
+        self.handed += 1;
+        let part_len = split();
+        let (part, schedule) = {
             let mut inner = held(&recording.inner);
-            inner.chunks.push_back(words);
-            !std::mem::replace(&mut inner.scheduled, true)
+            let part = inner.parts.len() - 1;
+            inner.parts[part].chunks.push_back(words);
+            let schedule = !std::mem::replace(&mut inner.parts[part].scheduled, true);
+            if self.closed {
+                // (Its last words: the close.)
+                inner.parts[part].sealed = true;
+            } else if part_len != 0
+                && self.handed >= part_len
+                && let Some(state) = &self.forward
+            {
+                // The part is long enough: what the title records from here
+                // on is another's, translated beside it.
+                inner.parts[part].sealed = true;
+                inner.parts.push(Part { state: Some(Box::new(state.carried())), ..Default::default() });
+                self.handed = 0;
+                PARTS.fetch_add(1, Relaxed);
+            }
+            (part, schedule)
         };
         if schedule {
-            held(&READY).push_back(recording.clone());
+            held(&READY).push_back((recording.clone(), part));
             WORK.notify_one();
         }
     }
 
     fn close(&mut self) {
-        if self.closed {
+        if self.closed || self.recording.is_none() {
             return;
         }
-        self.put(CLOSE, &[]);
+        // (Not by `put`: the words with the close are handed over as the
+        // last.)
+        self.words.push(CLOSE);
         self.closed = true;
         self.hand_over();
     }
@@ -162,8 +194,52 @@ impl Front {
 
 /// Streams' memory to use again.
 static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
-/// Recordings with words to translate.
-static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+/// Recordings with words to translate, and the part of each that has them.
+static READY: Mutex<VecDeque<(Arc<Recording>, usize)>> = Mutex::new(VecDeque::new());
+/// Since the last line of the log: parts begun behind a recording's first
+/// ([`split`]).
+static PARTS: AtomicU64 = AtomicU64::new(0);
+
+/// How many streams of [`CHUNK`] words a part of a recording has before
+/// the next begins (`VICTORY_THIN_SPLIT=<n>`; `1`: 6; unset or 0: a recording
+/// is one part, as before; A/B-able in diagnostics builds, which then go by
+/// 6).
+///
+/// A recording was translated by one thread from its first word to its
+/// last. At the title's boat mission one list of a frame has some 4,500
+/// calls, 35 ms of one thread, of a frame of 37, while the seven other
+/// threads that translate stood idle for 11 to 14 ms beside it (timeline
+/// n3), and the thread that prepares submissions stood up to 9 ms for that
+/// list. What a draw's translation needs of the calls before it is what the
+/// title set (`crate::draw::State::carried`); the thread of the title that
+/// records notes that as it hands the words over ([`forward`]), so a part
+/// can begin, on a host list of its own, as soon as its first words are
+/// there, whatever is left to translate before it. The parts' host lists
+/// run in their order, as those of a list cut at its waits do
+/// (`super::cut`).
+fn split() -> usize {
+    const USUAL: usize = 6;
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_THIN_SPLIT") {
+        return if on { USUAL } else { 0 };
+    }
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| match std::env::var("VICTORY_THIN_SPLIT").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(1) => USUAL,
+        Some(n) => n,
+        None => 0,
+    })
+}
+
+/// Whether a recording may come to have parts ([`split`]): the title's
+/// thread then notes what it sets from the recording's first word on.
+fn split_may() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::bit("VICTORY_THIN_SPLIT").is_some() {
+        return true;
+    }
+    split() != 0
+}
 static WORK: Condvar = Condvar::new();
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -190,18 +266,38 @@ pub(crate) struct Recording {
     abandoned: AtomicBool,
 }
 
-#[derive(Default)]
 struct Inner {
-    chunks: VecDeque<Vec<u64>>,
+    /// Its parts, in the order of their words ([`split`]): one, unless it
+    /// grew long.
+    parts: Vec<Part>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
-    /// It is among [`READY`] or being translated.
-    scheduled: bool,
     /// The title needs the open back list for a synchronous host API call.
     waiting_for_back: bool,
+}
+
+impl Default for Inner {
+    fn default() -> Self {
+        Inner { parts: vec![Part::default()], kept: Vec::new(), waiting_for_back: false }
+    }
+}
+
+/// A part of a recording: the words of it not translated yet, and the list
+/// of ours they go to.
+#[derive(Default)]
+struct Part {
+    chunks: VecDeque<Vec<u64>>,
+    /// It is among [`READY`] or being translated.
+    scheduled: bool,
+    /// No more words come: another part began behind it, or the title
+    /// closed the list.
+    sealed: bool,
     /// The list of ours (0: none yet).
     back: usize,
-    /// That list was closed by the stream.
+    /// What the title had set where the part begins (not the first part's:
+    /// that begins with the title's reset), until its list has it.
+    state: Option<Box<crate::draw::State>>,
+    /// That list is closed: by the stream, or at the part's end.
     closed: bool,
 }
 
@@ -225,9 +321,10 @@ impl Recording {
     /// the words written of it so far, and whether its list of ours stands at
     /// its close for the pass over the heap's views (`crate::host::aside`).
     pub(crate) fn standing(&self) -> (u64, bool) {
-        let back = held(&self.inner).back;
-        let at_close = back != 0
-            && super::host_list(back as This).is_some_and(|host| crate::host::aside::waits(std::ptr::from_ref(host) as usize));
+        let backs: Vec<usize> = held(&self.inner).parts.iter().map(|p| p.back).filter(|&b| b != 0).collect();
+        let at_close = backs.into_iter().any(|back| {
+            super::host_list(back as This).is_some_and(|host| crate::host::aside::waits(std::ptr::from_ref(host) as usize))
+        });
         (self.words.load(Relaxed), at_close)
     }
 
@@ -239,59 +336,122 @@ impl Recording {
         }
     }
 
-    /// The list of ours it went to (null: it was never begun).
-    pub(crate) fn back(&self) -> This {
-        held(&self.inner).back as This
+    /// The lists of ours it went to, in the order they run in (none: it was
+    /// never begun).
+    pub(crate) fn backs(&self) -> Vec<This> {
+        held(&self.inner).parts.iter().filter(|p| p.back != 0).map(|p| p.back as This).collect()
     }
 
-    /// Translates what there is.
-    fn run(&self) {
+    /// Translates what there is of part `part`.
+    fn run(&self, part: usize) {
         loop {
-            let (chunk, back) = {
+            // The next words; or, with none left and none to come, the
+            // part's end.
+            let (chunk, back, state) = {
                 let mut inner = held(&self.inner);
-                let Some(chunk) = inner.chunks.pop_front() else {
-                    inner.scheduled = false;
+                let p = &mut inner.parts[part];
+                let chunk = p.chunks.pop_front();
+                if chunk.is_none() && !(p.sealed && !p.closed && p.back != 0) {
+                    p.scheduled = false;
                     if inner.waiting_for_back {
                         self.moved.notify_all();
                     }
                     return;
-                };
-                if inner.back == 0 {
-                    inner.back = back_list(self.kind) as usize;
                 }
-                (chunk, inner.back as This)
+                if p.back == 0 {
+                    p.back = back_list(self.kind) as usize;
+                }
+                (chunk, p.back as This, p.state.take())
             };
-            let began = std::time::Instant::now();
-            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
-            STATS[0].fetch_add(calls, Relaxed);
-            STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
-            let mut inner = held(&self.inner);
-            inner.kept.push(chunk);
-            if closed {
-                inner.closed = true;
-                let kept = std::mem::take(&mut inner.kept);
-                self.done.store(true, Release);
-                self.moved.notify_all();
-                drop(inner);
-                give_back(kept);
-                STATS[2].fetch_add(1, Relaxed);
-                crate::queue::line_moved();
+            // A part behind the first begins where the title did not: its
+            // list is reset here and given what the title had set.
+            if let Some(state) = state {
+                begin_part(back, *state);
             }
+            let closed = match &chunk {
+                Some(chunk) => {
+                    let began = std::time::Instant::now();
+                    let (calls, closed) = translate(back, chunk, || self.abandoned.load(Acquire));
+                    STATS[0].fetch_add(calls, Relaxed);
+                    STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+                    closed
+                }
+                // The end of a part that another follows: its list is
+                // closed as the title's close would have closed it.
+                None => {
+                    super::close(back);
+                    true
+                }
+            };
+            let mut inner = held(&self.inner);
+            inner.kept.extend(chunk);
+            if !closed {
+                continue;
+            }
+            inner.parts[part].closed = true;
+            // All of it is translated when the last part's list is closed
+            // (the title's close) and every part's before it.
+            let last = inner.parts.len() - 1;
+            if !(inner.parts[last].sealed && inner.parts.iter().all(|p| p.closed)) {
+                continue;
+            }
+            // The memory the title was handed out for the list is kept by
+            // the list that runs last, whichever part it was named in.
+            if last > 0 {
+                let mut all = Vec::new();
+                for p in &inner.parts[..last] {
+                    // SAFETY: a list of ours that nothing records into now.
+                    let uploads = unsafe { &(*(p.back as This).cast::<List>()).uploads };
+                    all.append(&mut held(uploads));
+                }
+                // SAFETY: as above.
+                let uploads = unsafe { &(*(inner.parts[last].back as This).cast::<List>()).uploads };
+                held(uploads).append(&mut all);
+            }
+            let kept = std::mem::take(&mut inner.kept);
+            self.done.store(true, Release);
+            self.moved.notify_all();
+            drop(inner);
+            give_back(kept);
+            STATS[2].fetch_add(1, Relaxed);
+            crate::queue::line_moved();
         }
     }
+}
+
+/// The list `back` of ours begins a part of a recording behind its first
+/// ([`split`]): reset as the title's reset has the first part's, with what
+/// the title had set there, which is put on its host list
+/// (`crate::draw::State::replay`, as for the host list behind a cut).
+fn begin_part(back: This, state: crate::draw::State) {
+    // (Only whether there is an allocator is looked at.)
+    let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+    super::reset(back, allocator, std::ptr::null());
+    super::with_state(back, |host, s| {
+        *s = state;
+        s.replay(host);
+    });
 }
 
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
-        give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
-        if inner.back != 0 {
-            if !inner.closed {
-                // Left in the middle.
-                STATS[3].fetch_add(1, Relaxed);
-                super::close(inner.back as This);
+        let mut streams = std::mem::take(&mut inner.kept);
+        let mut left = false;
+        for part in &mut inner.parts {
+            streams.extend(part.chunks.drain(..));
+            if part.back != 0 {
+                if !part.closed {
+                    // Left in the middle.
+                    left = true;
+                    super::close(part.back as This);
+                }
+                held(&BACKS).push(part.back);
             }
-            held(&BACKS).push(inner.back);
+        }
+        give_back(streams);
+        if left {
+            STATS[3].fetch_add(1, Relaxed);
         }
     }
 }
@@ -325,7 +485,7 @@ fn start() {
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::queue::no_drain_here();
             loop {
-                let recording = {
+                let (recording, part) = {
                     let mut ready = held(&READY);
                     loop {
                         match ready.pop_front() {
@@ -334,7 +494,7 @@ fn start() {
                         }
                     }
                 };
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run(part))).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
             }
@@ -369,12 +529,14 @@ pub(crate) fn line(frames: f64) {
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
-        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}",
+        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; parts begun behind a list's first {:.1} (VICTORY_THIN_SPLIT={})",
         s[0],
         s[1] / 1000.0,
         s[2],
         CHUNKS.swap(0, Relaxed) as f64 / frames,
-        s[3]
+        s[3],
+        PARTS.swap(0, Relaxed) as f64 / frames,
+        split()
     );
 }
 
@@ -402,12 +564,23 @@ pub(crate) fn for_external(this: This) -> Option<This> {
     front.hand_over();
     let recording = front.recording.as_ref()?;
     let mut inner = held(&recording.inner);
-    if inner.scheduled {
+    // (Every part: the place is behind all that was written.)
+    if inner.parts.iter().any(|p| p.scheduled) {
         inner.waiting_for_back = true;
-        inner = recording.moved.wait_while(inner, |i| i.scheduled).unwrap_or_else(|e| e.into_inner());
+        inner = recording.moved.wait_while(inner, |i| i.parts.iter().any(|p| p.scheduled)).unwrap_or_else(|e| e.into_inner());
         inner.waiting_for_back = false;
     }
-    (inner.back != 0).then_some(inner.back as This)
+    // The last part's list: begun here if no word of the part was
+    // translated yet (it began just now, at the words handed over).
+    let last = inner.parts.len() - 1;
+    if last > 0 && inner.parts[last].back == 0 {
+        inner.parts[last].back = back_list(recording.kind) as usize;
+    }
+    let back = inner.parts[last].back;
+    if let Some(state) = inner.parts[last].state.take() {
+        begin_part(back as This, *state);
+    }
+    (back != 0).then_some(back as This)
 }
 
 /// An argument as a word.
@@ -720,6 +893,93 @@ extern "system" fn copy_texture_region_x(
     _flags: u32,
 ) {
     copy_texture_region(this, dst, x, y, z, src, source_box);
+}
+
+/// What the calls of a stream set of what the title sets (the pipeline, the
+/// heaps, root arguments, vertex and index buffers, targets, viewports,
+/// scissors, the blend factor, the stencil reference, the depth bounds), in
+/// `state`: as [`translate`] has their methods set it, with no list of ours
+/// (`crate::draw::State`'s `forward_` and `set_` methods). Every method the
+/// title's lists have that records is one of [`MINE`]; those not named here
+/// draw, copy, clear, wait or write, and set nothing a later call reads.
+fn forward(state: &mut crate::draw::State, stream: &[u64]) {
+    const TOPOLOGY: u64 = Plain::TOPOLOGY as u64;
+    const STENCIL_REF: u64 = Plain::STENCIL_REF as u64;
+    const DEPTH_BOUNDS: u64 = Plain::DEPTH_BOUNDS as u64;
+    const COMPUTE_TABLE: u64 = Plain::COMPUTE_TABLE as u64;
+    const GRAPHICS_TABLE: u64 = Plain::GRAPHICS_TABLE as u64;
+    const COMPUTE_CONSTANT: u64 = Plain::COMPUTE_CONSTANT as u64;
+    const GRAPHICS_CONSTANT: u64 = Plain::GRAPHICS_CONSTANT as u64;
+    const COMPUTE_VIEW: u64 = Plain::COMPUTE_VIEW as u64;
+    const GRAPHICS_VIEW: u64 = Plain::GRAPHICS_VIEW as u64;
+    const SET_PIPELINE: u64 = Plain::SET_PIPELINE as u64;
+    fn items<'a, T>(items: *const T, count: usize) -> &'a [T] {
+        if items.is_null() || count == 0 {
+            return &[];
+        }
+        // SAFETY: `count` items of the stream, written by the method that
+        // recorded them.
+        unsafe { std::slice::from_raw_parts(items, count) }
+    }
+    let mut i = 0;
+    while i < stream.len() {
+        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        let w = &stream[i + 1..i + 1 + len];
+        i += 1 + len;
+        let arg = |k: usize| w.get(k).copied().unwrap_or(0);
+        let n = arg(0) as usize;
+        match op {
+            RESET => {
+                *state = crate::draw::State::default();
+                state.set_pipeline(arg(0) as This);
+            }
+            SET_PIPELINE => state.set_pipeline(arg(0) as This),
+            TOPOLOGY => state.forward_topology(arg(0) as u32),
+            STENCIL_REF => state.forward_stencil_ref(arg(0) as u32),
+            DEPTH_BOUNDS => state.forward_depth_bounds(Word::unword(arg(0)), Word::unword(arg(1))),
+            COMPUTE_TABLE => state.set_table(true, arg(0) as u32, arg(1)),
+            GRAPHICS_TABLE => state.set_table(false, arg(0) as u32, arg(1)),
+            COMPUTE_CONSTANT => state.set_constants(true, arg(0) as u32, &[arg(1) as u32], arg(2) as u32),
+            GRAPHICS_CONSTANT => state.set_constants(false, arg(0) as u32, &[arg(1) as u32], arg(2) as u32),
+            COMPUTE_VIEW => state.set_view(true, arg(0) as u32, arg(1)),
+            GRAPHICS_VIEW => state.set_view(false, arg(0) as u32, arg(1)),
+            VIEWPORTS => state.forward_viewports(items(at::<D3D12_VIEWPORT>(w, 1, n), n)),
+            SCISSORS => state.forward_scissors(items(at::<RECT>(w, 1, n), n)),
+            // SAFETY: four floats of the stream, or null.
+            BLEND_FACTOR => state.forward_blend_factor(unsafe { at::<[f32; 4]>(w, 1, n).as_ref() }),
+            HEAPS => state.set_heaps(items(at::<This>(w, 1, n), n)),
+            COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS => {
+                let count = arg(1) as usize;
+                state.set_constants(op == COMPUTE_CONSTANTS, arg(0) as u32, items(at::<u32>(w, 2, count), count), (arg(0) >> 32) as u32);
+            }
+            // SAFETY: a view of the stream, or null.
+            INDEX_BUFFER => state.set_index_buffer(unsafe { at::<IndexView>(w, 1, n).as_ref() }),
+            VERTEX_BUFFERS => {
+                let (start, count) = (arg(0) as u32, (arg(0) >> 32) as u32);
+                if arg(1) != 0 {
+                    state.set_vertex_buffers(start, items(at_or::<VertexView>(w, 2), count as usize));
+                } else {
+                    state.clear_vertex_buffers(start, count);
+                }
+            }
+            TARGETS => {
+                // (The views' records are in the stream, which is kept until
+                // the recording is translated: the same places `translate`
+                // names.)
+                let n = n.min(8);
+                let mut handles = [0u64; 8];
+                let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
+                for (k, h) in handles.iter_mut().enumerate().take(n) {
+                    if arg(1) >> k & 1 != 0 {
+                        *h = place(k);
+                    }
+                }
+                let depth = if arg(2) != 0 { place(n) } else { 0 };
+                state.forward_targets(&handles[..n], depth);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Makes the calls of a stream on `list`: how many, and whether the last one

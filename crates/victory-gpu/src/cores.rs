@@ -263,6 +263,17 @@ fn ask(what: &str, from: u32) {
             Some("2") => 3,
             _ => 2,
         });
+        // Diagnostics: known by its level where the priorities change
+        // while the title runs ([`settle_boost`]).
+        #[cfg(feature = "diagnostics")]
+        if boost_changes() {
+            use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_SET_LIMITED_INFORMATION};
+            // SAFETY: our own thread; the handle stays open.
+            let thread = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
+            if !thread.is_null() {
+                BOOSTED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, from, upto));
+            }
+        }
         if from <= upto {
             use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
             // How far above (`VICTORY_BOOST_LEVEL`: 1 above normal, the
@@ -321,6 +332,45 @@ fn ask(what: &str, from: u32) {
     ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, what == "victory-submit"));
     settle();
     tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
+}
+
+/// Diagnostics: our threads that asked ([`ask`]), each with its level and
+/// the level up to which threads are above normal by `VICTORY_BOOST`.
+#[cfg(feature = "diagnostics")]
+static BOOSTED: std::sync::Mutex<Vec<(usize, u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// Diagnostics: whether our threads' priorities change while the title
+/// runs: `VICTORY_AB` names `VICTORY_BOOST_LISTS` (the threads that
+/// translate the title's lists above normal too, as `VICTORY_BOOST=2` has
+/// them from the start) or `VICTORY_BOOST_NONE` (none of ours above normal).
+#[cfg(feature = "diagnostics")]
+fn boost_changes() -> bool {
+    crate::ab::bit("VICTORY_BOOST_LISTS").is_some() || crate::ab::bit("VICTORY_BOOST_NONE").is_some()
+}
+
+/// Diagnostics: the priorities of our threads as the two switches of
+/// [`boost_changes`] are now. Called when one of them changed.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn settle_boost() {
+    use windows_sys::Win32::System::Threading::SetThreadPriority;
+    if !boost_changes() {
+        return;
+    }
+    let none = crate::ab::pick("VICTORY_BOOST_NONE") == Some(true);
+    let lists = crate::ab::pick("VICTORY_BOOST_LISTS") == Some(true);
+    let threads = BOOSTED.lock().unwrap_or_else(|e| e.into_inner());
+    for &(thread, from, upto) in threads.iter() {
+        let upto = if none {
+            0
+        } else if lists {
+            upto.max(3)
+        } else {
+            upto
+        };
+        // SAFETY: a handle kept open.
+        unsafe { SetThreadPriority(thread as _, i32::from(from <= upto)) };
+    }
+    tracing::info!(none, lists, threads = threads.len(), "our threads' priorities (VICTORY_BOOST_NONE, VICTORY_BOOST_LISTS)");
 }
 
 #[cfg(test)]

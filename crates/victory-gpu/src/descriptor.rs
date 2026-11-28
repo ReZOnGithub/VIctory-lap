@@ -1296,9 +1296,10 @@ fn words_for(view: View) -> [u32; 2] {
             View::Placed(unordered, resource, desc) => {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
-                    // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_index.get(&shape).copied();
-                    let shape = known.or_else(|| views_write().shape(shape));
+                    // Nearly every placed view has a shape seen before: by
+                    // this thread too, which then needs no lock for it
+                    // (`shape_named`).
+                    let shape = shape_named(shape);
                     if let Some(shape) = shape {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
                         return placed_words(shape, address);
@@ -1313,6 +1314,64 @@ fn words_for(view: View) -> [u32; 2] {
         return words;
     }
     views_write().entry(view)
+}
+
+/// The number of `shape` among the shapes of placed views ([`Views::shape`];
+/// `None`: there is no room for another). A shape's number never changes,
+/// so each thread keeps those it asked for (`VICTORY_SHAPE_NAMED=0`: the
+/// table's lock is taken every time, as before).
+///
+/// The title writes some 7,800 placed views a frame at its boat mission,
+/// on a dozen threads, and each took the table's lock shared to find its
+/// shape's number: its threads waited 10 to 12 ms a frame there for one
+/// another (timeline n0: `record` under `create_placed_srv`, up to 12 ms a
+/// wait), behind the few that take the lock alone for a view not seen
+/// before.
+fn shape_named(shape: Shape) -> Option<u32> {
+    use std::hash::{Hash, Hasher};
+    const KEPT: usize = 1024;
+    struct Fnv(u64);
+    impl Hasher for Fnv {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let find = |shape: Shape| {
+        let known = views_read().shape_index.get(&shape).copied();
+        known.or_else(|| views_write().shape(shape))
+    };
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_SHAPE_NAMED") == Some(false) {
+        return find(shape);
+    }
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SHAPE_NAMED").is_none_or(|v| v != "0")) {
+        return find(shape);
+    }
+    thread_local! {
+        static NAMED: std::cell::RefCell<Vec<Option<(Shape, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut hasher = Fnv(0xcbf2_9ce4_8422_2325);
+    shape.hash(&mut hasher);
+    let at = (hasher.finish() >> 20) as usize % KEPT;
+    NAMED.with_borrow_mut(|named| {
+        if named.is_empty() {
+            named.resize(KEPT, None);
+        }
+        if let Some((kept, number)) = &named[at]
+            && *kept == shape
+        {
+            return Some(*number);
+        }
+        let number = find(shape)?;
+        named[at] = Some((shape, number));
+        Some(number)
+    })
 }
 
 fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {

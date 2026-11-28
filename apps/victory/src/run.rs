@@ -815,6 +815,15 @@ fn nv_defaults() {
         ("VICTORY_GUARD_SHARED", "1"),
         ("VICTORY_VALUE_OURS", "1"),
         ("VICTORY_SEND_SYNC_BESIDE", "1"),
+        // A long list is translated in parts on several threads (six
+        // streams of 1,024 words to a part): one list of a frame at the boat
+        // has some 4,500 calls, 35 ms of one thread while seven stood idle,
+        // and the thread that prepares submissions stood for it. A/B run
+        // ab_g6: the frame's median 0.31 +-0.12 ms shorter, that thread's
+        // standing at waits 1.10 to 0.75 ms a frame. The picture the same
+        // (captures cap_nosplit and cap_split), and the host's debug layer
+        // says nothing it did not say before (run dbg2).
+        ("VICTORY_THIN_SPLIT", "1"),
     ];
     for &(name, value) in SET {
         if std::env::var_os(name).is_none() {

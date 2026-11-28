@@ -1442,6 +1442,66 @@ impl State {
         }
     }
 
+    /// What the title set that [`State::replay`] puts on a host list, noted
+    /// with no host list there: for a state kept beside a recording that is
+    /// translated in parts on several threads (`crate::list::thin`), which
+    /// is replayed on each part's host list.
+    pub(crate) fn forward_topology(&mut self, topology: u32) {
+        self.topology = topology;
+        self.topology_set = true;
+    }
+    pub(crate) fn forward_targets(&mut self, handles: &[u64], depth: u64) {
+        self.target_handles.clear();
+        self.target_handles.extend_from_slice(handles);
+        self.depth_handle = depth;
+        self.targets_set = true;
+    }
+    pub(crate) fn forward_viewports(&mut self, viewports: &[D3D12_VIEWPORT]) {
+        self.viewports.clear();
+        self.viewports.extend_from_slice(viewports);
+    }
+    pub(crate) fn forward_scissors(&mut self, rects: &[RECT]) {
+        self.scissors.clear();
+        self.scissors.extend_from_slice(rects);
+    }
+    pub(crate) fn forward_blend_factor(&mut self, factor: Option<&[f32; 4]>) {
+        self.blend = factor.copied();
+    }
+    pub(crate) fn forward_stencil_ref(&mut self, reference: u32) {
+        self.stencil = Some(reference);
+    }
+    pub(crate) fn forward_depth_bounds(&mut self, min: f32, max: f32) {
+        self.depth_bounds = Some([min, max]);
+    }
+
+    /// A state with what the title set in this one and nothing of what a
+    /// host list was given or what was made for its draws: the state a part
+    /// of a recording begins with ([`State::replay`] then puts it on the
+    /// part's host list). What the title sets is the pipeline, the heaps,
+    /// the root arguments, the vertex and index buffers, and what `replay`
+    /// names; everything else in a state is made by the draws of one host
+    /// list for that list (its tables and slots, what it has bound).
+    pub(crate) fn carried(&self) -> State {
+        let mut state = State::default();
+        state.pipeline = self.pipeline;
+        state.heaps = self.heaps;
+        state.graphics.clone_from(&self.graphics);
+        state.compute.clone_from(&self.compute);
+        state.vertex = self.vertex;
+        state.index = self.index;
+        state.topology = self.topology;
+        state.topology_set = self.topology_set;
+        state.target_handles.clone_from(&self.target_handles);
+        state.depth_handle = self.depth_handle;
+        state.targets_set = self.targets_set;
+        state.viewports.clone_from(&self.viewports);
+        state.scissors.clone_from(&self.scissors);
+        state.blend = self.blend;
+        state.stencil = self.stencil;
+        state.depth_bounds = self.depth_bounds;
+        state
+    }
+
     /// The user-data value of a root argument, as translated shaders read
     /// it: a table's byte offset in its heap, a constant's value.
     fn user_value(&self, compute: bool, slot: u8, root: RootType, dword: u32) -> u32 {
