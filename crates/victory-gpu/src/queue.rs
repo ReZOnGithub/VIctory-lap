@@ -843,6 +843,46 @@ pub(crate) enum Written {
     SystemTimestamp,
 }
 
+/// The values we wrote ourselves when a list had run, by address: the last
+/// at each ([`Written::write`]; forgotten whole past a few thousand).
+#[cfg(windows)]
+static OURS: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> = std::sync::Mutex::new(None);
+
+/// Whether the value at `at` (its low `bytes`) is one we wrote ourselves
+/// when a list had run, and `holds` for it: the wait it meets was met in the
+/// card's order, not by a write of the title's processor.
+#[cfg(windows)]
+pub(crate) fn value_is_ours(at: usize, bytes: usize, holds: impl Fn(u64) -> bool) -> bool {
+    let Some(ours) = OURS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&at).copied()) else {
+        return false;
+    };
+    let ours = if bytes == 4 { ours & 0xffff_ffff } else { ours };
+    if !holds(ours) {
+        return false;
+    }
+    // (What memory holds now: the title may have written there since.)
+    let mut raw = [0u8; 8];
+    crate::host::read_into(at as *const u8, &mut raw[..bytes.min(8)]) && u64::from_le_bytes(raw) == ours
+}
+
+/// Whether a memory value wait met by a value we wrote ourselves when a list
+/// had run leaves its queue's mark as it is (`VICTORY_VALUE_OURS=1`; off;
+/// A/B-able): `behind`'s `raises`. The title's queues wait for each other's
+/// lists by such values; each wait gone past raised the mark of what its
+/// queue has behind it to that moment, as a value the title's processor
+/// writes must (it writes what the lists read, then the value), and nothing
+/// asked about before then served the submission (`crate::watch`'s
+/// `ask_shared` and `view_shared`, the heaps' records' rounds).
+#[cfg(windows)]
+pub(crate) fn value_ours() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_VALUE_OURS") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VALUE_OURS").is_some_and(|v| v == "1"))
+}
+
 impl Written {
     /// Stores the low `bytes` (4 or 8) of the value at `at`.
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
@@ -871,6 +911,16 @@ impl Written {
         // In title memory: the askings' marks learn it.
         #[cfg(windows)]
         crate::watch::we_wrote(at as usize, bytes);
+        // (A value, not a clock: known as ours where a wait asks, `value_is_ours`.)
+        #[cfg(windows)]
+        if let Written::Value(_) = self {
+            let mut ours = OURS.lock().unwrap_or_else(|e| e.into_inner());
+            let ours = ours.get_or_insert_with(Default::default);
+            if ours.len() > 4096 {
+                ours.clear();
+            }
+            ours.insert(at as usize, value);
+        }
     }
 }
 

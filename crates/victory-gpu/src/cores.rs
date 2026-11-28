@@ -295,7 +295,14 @@ fn ask(what: &str, from: u32) {
     // cores, only six of them: the rest of the process is kept off one core
     // and that thread on it ([`settle`]).
     if fast.is_empty() {
-        if what == "victory-submit" && lane_core() {
+        // (Known too where the switch changes while the title runs,
+        // `crate::ab`: it was only if on when the thread began, so a run
+        // that began with it off never gave the thread its core.)
+        #[cfg(feature = "diagnostics")]
+        let may = crate::ab::bit("VICTORY_LANE_CORE").is_some();
+        #[cfg(not(feature = "diagnostics"))]
+        let may = false;
+        if what == "victory-submit" && (lane_core() || may) {
             // SAFETY: our own thread; the handle stays open.
             let thread = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
             if !thread.is_null() {

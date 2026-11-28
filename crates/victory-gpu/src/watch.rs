@@ -1032,11 +1032,20 @@ pub(crate) fn we_wrote(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    // (View memory the title shows at other addresses too is written there
+    // as well, `view_shared`. Found before the floors are held.)
+    let others = elsewhere(at, len);
     let floor = next_asking();
     let mut floors = FLOORS.lock().unwrap_or_else(|e| e.into_inner());
     for piece in at / PAGE / EARLY_PIECE..=(at + len - 1) / PAGE / EARLY_PIECE {
         let at = floors.entry(piece).or_insert(0);
         *at = (*at).max(floor);
+    }
+    for (_, others) in others {
+        for other in others {
+            let at = floors.entry(other / PAGE / EARLY_PIECE).or_insert(0);
+            *at = (*at).max(floor);
+        }
     }
 }
 
@@ -1198,6 +1207,154 @@ static SHARED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::A
 #[cfg(feature = "diagnostics")]
 pub(crate) fn shared_counts() -> [u64; 4] {
     std::array::from_fn(|i| SHARED[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether a refresh of guarded view memory, too, leaves its asking to one
+/// made since the submission was queued (`VICTORY_GUARD_SHARED=1`; `0`: every
+/// refresh asks the guards, as before; A/B-able). [`ask_shared`] for the
+/// memory the kernel does not watch.
+///
+/// What it was (boat, runs n0/n1): the title's 174 MB heap of constants is
+/// view memory, written by the title all through a frame and named whole by
+/// the lists of 11 of a frame's 17 preparings. Each of them asked the guards
+/// again (53 view ranges a frame block by block, ~200 blocks made read-only,
+/// ~190 faults of the title's threads behind them) and copied what the title
+/// had written since the preparing before, on one thread, while the
+/// submitting thread stood waiting for it: 6.3 of its 41 ms a frame. But the
+/// thread comes to a submission some twelve submissions after the title
+/// queued it, and what the title wrote into the heap in between is for
+/// later submissions.
+///
+/// Why nothing is missed: as for [`ask_shared`]. An asking of the guards
+/// takes its number before it looks at any block ([`writes_where`]), so one
+/// whose number is above the submission's mark began after everything the
+/// submission's lists read was written: every block written, mapped or put
+/// into beside its guard before that was not clean when it looked, was told
+/// as written and is noted in the journal before the range is known as asked
+/// ([`stamps_publish`]). A refresh of the range then takes from the journal
+/// what its copy does not hold, as it does for a range known by its bits
+/// ([`published`]); the blocks written since are later submissions', and the
+/// next asking finds them. What we write into title memory ourselves raises
+/// the floors where it lies and at every other address its pages are shown
+/// at ([`we_wrote`]), and only an asking after that serves.
+fn view_shared() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_GUARD_SHARED") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_SHARED").is_some_and(|v| v == "1"))
+}
+
+thread_local! {
+    /// The mark of the submission whose refreshes this thread does now
+    /// ([`view_shared`]); 0: none, or not known.
+    static VIEW_MARK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The mark the calling thread refreshes by ([`view_shared`]), for the
+/// threads it shares its refreshes with ([`view_marked`]).
+pub(crate) fn view_mark() -> u64 {
+    VIEW_MARK.get()
+}
+
+/// Until what it returns is dropped, the calling thread refreshes for the
+/// submission with `mark` ([`view_mark`] of the thread that prepares it).
+pub(crate) fn view_marked(mark: u64) -> ViewMarked {
+    ViewMarked(VIEW_MARK.replace(mark))
+}
+
+/// See [`view_marked`].
+pub(crate) struct ViewMarked(u64);
+
+impl Drop for ViewMarked {
+    fn drop(&mut self) {
+        VIEW_MARK.set(self.0);
+    }
+}
+
+/// The submission's refreshes are done: nothing more is left to earlier
+/// askings on this thread.
+pub(crate) fn view_mark_end() {
+    VIEW_MARK.set(0);
+}
+
+/// Since the last frame line ([`view_shared`]): askings of the guards left
+/// out, refreshes found to copy nothing without one, and askings of the
+/// guards made (all threads).
+static VIEW_SHARED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Diagnostics, since the last frame line: questions of [`view_asked`] about
+/// ranges of 4 MiB or more, whatever the switch: with no mark; answered yes;
+/// no for want of an asking of all of the range, ever; no for one after what
+/// we wrote there ourselves ([`floor_of`]); no for one after the mark alone.
+/// Then the sum of what the asking number was past the mark, and past the
+/// range's floor, at those questions (how old marks are, in askings).
+pub(crate) static VIEW_WHY: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// Since the last frame line: memory value waits the line went past that
+/// memory met, and of them those met by a value we wrote ourselves when a
+/// list had run (`crate::queue`'s `value_ours`).
+pub(crate) static VALUE_RAISES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// For the frame line.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn view_shared_line(frames: f64) -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let c: Vec<f64> = VIEW_SHARED.iter().map(|n| n.swap(0, Relaxed) as f64 / frames).collect();
+    let w: Vec<f64> = VIEW_WHY.iter().map(|n| n.swap(0, Relaxed) as f64).collect();
+    let r: Vec<f64> = VALUE_RAISES.iter().map(|n| n.swap(0, Relaxed) as f64 / frames).collect();
+    let asked = (w[1] + w[2] + w[3] + w[4]).max(1.0);
+    format!(
+        "view memory left to askings since the submission was queued (VICTORY_GUARD_SHARED={}) per frame: {:.1} askings of the guards left out, \
+         {:.1} refreshes known to copy nothing by it, {:.1} askings of the guards made; ranges of 4 MiB or more asked whether: {:.1} with no mark, \
+         {:.1} yes, {:.1} never asked whole, {:.1} not since we wrote there, {:.1} not since the mark (the asking number {:.0} past the mark and \
+         {:.0} past the floor on average); value waits gone past that memory met: {:.1}, {:.1} of them by a value of ours",
+        u8::from(view_shared()),
+        c[0],
+        c[1],
+        c[2],
+        w[0] / frames,
+        w[1] / frames,
+        w[2] / frames,
+        w[3] / frames,
+        w[4] / frames,
+        w[5] / asked,
+        w[6] / asked,
+        r[0],
+        r[1]
+    )
+}
+
+/// Whether pages `[first, last)` were asked about since the submission the
+/// calling thread refreshes for was queued ([`view_shared`]).
+fn view_asked(first: usize, last: usize) -> bool {
+    let mark = VIEW_MARK.get();
+    #[cfg(feature = "diagnostics")]
+    if last - first >= (4 << 20) / PAGE {
+        use std::sync::atomic::Ordering::Relaxed;
+        if mark == 0 {
+            VIEW_WHY[0].fetch_add(1, Relaxed);
+        } else {
+            let floor = floor_of(first, last);
+            let stamps = STAMPS.read().unwrap_or_else(|e| e.into_inner());
+            let why = if stamps.above(first, last, mark.max(floor)) {
+                1
+            } else if !stamps.above(first, last, 0) {
+                2
+            } else if stamps.above(first, last, mark) {
+                3
+            } else {
+                4
+            };
+            drop(stamps);
+            VIEW_WHY[why].fetch_add(1, Relaxed);
+            let now = ASKED.load(Relaxed);
+            VIEW_WHY[5].fetch_add(now.saturating_sub(mark), Relaxed);
+            VIEW_WHY[6].fetch_add(now.saturating_sub(floor), Relaxed);
+        }
+    }
+    mark != 0 && view_shared() && asked_since(first, last, mark)
 }
 
 /// The askings this thread made are noted in the journal: their ranges are
@@ -1728,6 +1885,9 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         _ if !ask_marks() && !ask_shared() => 0,
         mark => mark.max(ASK_FLOOR.load(std::sync::atomic::Ordering::Relaxed)),
     };
+    // (For the refreshes of view memory, on this thread and those it shares
+    // them with: `view_shared`.)
+    VIEW_MARK.set(mark);
     ask_ahead_held(ranges, true, mark);
     spent.next("asking: the rest");
     ask_rest(ranges, true, if ask_shared() { mark } else { 0 });
@@ -2029,6 +2189,12 @@ pub(crate) fn writes_where(start: usize, end: usize, guarded: bool, skip: Option
         }
         return Some(fresh());
     }
+    // Asked about since the submission was queued (`view_shared`): the
+    // journal has what it reads; what was written since is not its own.
+    if guarded && view_asked(first, last) {
+        VIEW_SHARED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Some(fresh());
+    }
     // Renderer port #6: view memory, which the kernel would refuse, and the
     // caller does not ask the guards (textures, which then guard by a way of
     // their own): no kernel call, ~300 a frame (run guard-2).
@@ -2050,6 +2216,22 @@ pub(crate) fn writes_where(start: usize, end: usize, guarded: bool, skip: Option
         port6_count(P6_NOT_ASKED, 1);
     }
     let refused = protected || viewed;
+    // (`view_shared`: what was written before this number was taken is in
+    // the guards' answer. Taken whether or not it is on, as the kernel
+    // askings' is.)
+    let view_stamp = next_asking();
+    let stamp_guards = |asked: bool| {
+        if asked {
+            VIEW_SHARED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            STAMPED.with(|s| {
+                let mut s = s.borrow_mut();
+                if s.len() > 4096 {
+                    s.clear();
+                }
+                s.push((first, last, view_stamp));
+            });
+        }
+    };
     let pages = match if refused { None } else { kernel_written(first, last) } {
         Some(pages) => pages,
         None => {
@@ -2086,6 +2268,7 @@ pub(crate) fn writes_where(start: usize, end: usize, guarded: bool, skip: Option
     if pages.is_empty() {
         // Nothing to note: the others may go on reading. (Known as asked
         // from now on, `ask_shared`.)
+        stamp_guards(guards_asked);
         stamps_publish();
         return Some(fresh());
     }
@@ -2114,7 +2297,9 @@ pub(crate) fn writes_where(start: usize, end: usize, guarded: bool, skip: Option
     if guards_asked && light() {
         publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
     }
-    // Its pages noted: known as asked from now on (`ask_shared`).
+    // Its pages noted: known as asked from now on (`ask_shared`,
+    // `view_shared`).
+    stamp_guards(guards_asked);
     stamps_publish();
     Some(answer)
 }
@@ -2243,7 +2428,11 @@ fn nothing_new_chunks(
     }
     let j = journal();
     if !known && !j.ahead.holds(first, last) {
-        return false;
+        // (`view_shared`: asked about since the submission was queued.)
+        if !view_asked(first, last) {
+            return false;
+        }
+        VIEW_SHARED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
@@ -2381,7 +2570,11 @@ fn nothing_new_pages(start: usize, end: usize, base: usize, copied: &[u64], rang
     }
     let j = journal();
     if !known && !j.ahead.holds(first, last) {
-        return false;
+        // (`view_shared`: asked about since the submission was queued.)
+        if !view_asked(first, last) {
+            return false;
+        }
+        VIEW_SHARED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;

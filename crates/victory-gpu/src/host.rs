@@ -2556,6 +2556,13 @@ fn send_beside() -> bool {
 /// line to be empty before it (profile bop4). Not with the copy queue of
 /// `upq`, which goes to the queue from here.
 fn send_sync_beside() -> bool {
+    // Diagnostics: on and off while the title runs (`crate::ab`). What reads
+    // it reads it once for a submission (`Host::card_before`): the order on
+    // the queue is the line's either way.
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SEND_SYNC_BESIDE") {
+        return on && send_beside() && !upq::on();
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         send_beside() && !upq::on() && (submit_stages() || std::env::var_os("VICTORY_SEND_SYNC_BESIDE").is_some_and(|v| v == "1"))
@@ -2615,6 +2622,10 @@ fn stages_depth() -> u64 {
 /// line's order, so the sync job, given while the queue's order is held,
 /// still goes to the queue ahead of the lists it was made for.
 fn sync_record_beside() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SYNC_RECORD_BESIDE") {
+        return on && send_sync_beside() && !upcheck::on();
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         send_sync_beside()
@@ -5881,7 +5892,10 @@ impl Host {
         // (Behind the lists of the submission before: `send_beside`. With
         // `send_sync_beside` what goes to the queue here goes by that
         // thread as well, in its order.)
-        if !send_sync_beside() {
+        // (Read once: they may change while the title runs, `crate::ab`.)
+        let sync_beside = send_sync_beside();
+        let record_beside = sync_beside && sync_record_beside();
+        if !sync_beside {
             send_flush(Flush::CardBefore);
         }
         // With the relay: the order of the queue is held from here until
@@ -5930,7 +5944,7 @@ impl Host {
         // (`sync_record_beside`: the copies the plan keeps; their ranges go
         // to the sending thread with the job, not copied.)
         let mut synced: Option<Vec<Arc<crate::shadow::Shadow>>> = None;
-        if !dirty.is_empty() && sync_record_beside() {
+        if !dirty.is_empty() && record_beside {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
@@ -6075,7 +6089,7 @@ impl Host {
                     }
                     list.Close()?;
                     let list: ID3D12CommandList = list.cast()?;
-                    if send_sync_beside() {
+                    if sync_beside {
                         // (In the line's order: behind the lists of the
                         // submission before, ahead of this one's.)
                         send_later(Box::new(move || {
@@ -6156,7 +6170,7 @@ impl Host {
             }
         }
         work.taken = at;
-        if plan.ranges.iter().any(|r| r.compared) && late && sync_record_beside() {
+        if plan.ranges.iter().any(|r| r.compared) && late && record_beside {
             let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
@@ -7737,6 +7751,7 @@ impl Host {
         stage.next("submit: the last refreshes");
         batch.flush();
         crate::watch::ask_once_end();
+        crate::watch::view_mark_end();
         #[cfg(feature = "diagnostics")]
         split.part(2);
         stage.next("submit: snapshots");
@@ -8506,7 +8521,10 @@ impl HostList {
         let Some((at, coming)) = self.coming.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
-        let found = coming.wait();
+        let found = {
+            let _waiting = aside::waiting(std::ptr::from_ref(self) as usize);
+            coming.wait()
+        };
         let mut deferred = self.deferred();
         let at = at.min(deferred.copies.len());
         deferred
@@ -10957,12 +10975,16 @@ impl Batch {
         if crate::shadow::wide_two_ends() {
             due.sort_by_key(|staging| std::cmp::Reverse(staging.bytes()));
         }
+        // (`crate::watch::view_shared`: by this submission's mark, on
+        // whichever thread.)
+        let mark = crate::watch::view_mark();
         let _split = crate::shadow::wide_each_split(spans.len() + due.len(), move |i| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
                 due[i].refresh();
                 return;
             };
+            let _marked = crate::watch::view_marked(mark);
             let (shadow, from, to) = &spans[i];
             if many && shadow.nothing_new(*from, *to - *from) {
                 #[cfg(feature = "diagnostics")]
@@ -11148,7 +11170,9 @@ impl Batch {
             if light {
                 // A number to a free thread, not a job to each copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
+                let mark = crate::watch::view_mark();
                 crate::shadow::wide_each(refreshes.len(), move |i| {
+                    let _marked = crate::watch::view_marked(mark);
                     let (shadow, from, to) = &refreshes[i];
                     if (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
                         #[cfg(feature = "diagnostics")]

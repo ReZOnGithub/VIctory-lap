@@ -62,6 +62,12 @@ pub(super) trait Work: Send {
     fn idle_kind(&self) -> usize {
         0
     }
+    /// Diagnostics, of lists being translated ([`LISTS_STOOD`]): 0 the
+    /// largest not done is small, 1 middling, 2 large, 3 one of them stands
+    /// at its close.
+    fn idle_class(&self) -> usize {
+        0
+    }
     /// Whether it is a present: everything before it goes first, met or not.
     fn shows(&self) -> bool;
     /// Whether it is a submission.
@@ -289,6 +295,12 @@ impl<W: Work> Lane<W> {
                     } else {
                         let began = Instant::now();
                         let kind = state.items.front().map_or(0, |e| e.what.idle_kind());
+                        let class = if kind == 3 { state.items.front().map_or(0, |e| e.what.idle_class()) } else { 0 };
+                        let stood = |us: u64| {
+                            if kind == 3 {
+                                LISTS_STOOD[class.min(3)].fetch_add(us, Relaxed);
+                            }
+                        };
                         // The first milliseconds of standing it looks again
                         // at once, awake ([`stand_spin`]): what it stands at
                         // is mostly a value the title's processor writes a
@@ -303,6 +315,7 @@ impl<W: Work> Lane<W> {
                             }
                             std::thread::yield_now();
                             IDLE[1 + kind.min(4)].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+                            stood(began.elapsed().as_micros() as u64);
                             state = self.lock();
                             break;
                         }
@@ -312,6 +325,7 @@ impl<W: Work> Lane<W> {
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
                         state = back;
                         IDLE[1 + kind.min(4)].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+                        stood(began.elapsed().as_micros() as u64);
                         if out.timed_out() {
                             IDLE[6].fetch_add(1, Relaxed);
                             break;
@@ -521,6 +535,12 @@ pub(crate) static JOIN_END: [std::sync::atomic::AtomicU64; 8] = [const { std::sy
 /// looks that ran out.
 pub(crate) static IDLE: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
+/// Microseconds the line's thread stood with lists being translated, since
+/// the start, by the most words written of one not yet translated: under
+/// 8,000, under 16,000, more; and with one of them at its close, waiting
+/// for the pass over the heap's views (whatever its size).
+pub(crate) static LISTS_STOOD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// How long the line's thread looks again awake when it stands at
 /// something (`VICTORY_STAND_SPIN_US`, 3000 unless set; 0: a look every
 /// millisecond, as before).
@@ -642,7 +662,18 @@ impl Work for Job {
             return true;
         }
         match self {
-            Job::Value(wait) => wait.met(),
+            Job::Value(wait) => {
+                if !wait.met() {
+                    return false;
+                }
+                // Met in memory: by the title's processor, or by a value we
+                // wrote there when a list had run, which is the card's order
+                // as a flight's is (`crate::queue::value_ours`).
+                let ours = wait.met_by_ours();
+                crate::watch::VALUE_RAISES[0].fetch_add(1, Relaxed);
+                crate::watch::VALUE_RAISES[1].fetch_add(u64::from(ours), Relaxed);
+                !(ours && crate::queue::value_ours())
+            }
             _ => true,
         }
     }
@@ -658,6 +689,24 @@ impl Work for Job {
                 crate::host::warm(order.iter().filter_map(|&i| lists.get(i)).map(crate::list::Detached::host));
             }
             _ => {}
+        }
+    }
+
+    fn idle_class(&self) -> usize {
+        let Job::Lists(_, recordings) = self else {
+            return 0;
+        };
+        let (mut most, mut at_close) = (0, false);
+        for r in recordings.iter().filter(|r| !r.done()) {
+            let (words, closing) = r.standing();
+            most = most.max(words);
+            at_close |= closing;
+        }
+        match most {
+            _ if at_close => 3,
+            0..8_000 => 0,
+            8_000..16_000 => 1,
+            _ => 2,
         }
     }
 
@@ -1121,8 +1170,10 @@ pub(super) fn line(frames: f64) {
         JOIN_END.iter().map(|c| c.load(Relaxed)).collect::<Vec<_>>()
     );
     tracing::info!(
-        "the line's thread stood, ms since the start (empty, other, fence wait, value wait, lists translated, run/present; 1 ms looks run out): {:?}",
-        IDLE.iter().enumerate().map(|(i, c)| if i < 6 { c.load(Relaxed) / 1000 } else { c.load(Relaxed) }).collect::<Vec<_>>()
+        "the line's thread stood, ms since the start (empty, other, fence wait, value wait, lists translated, run/present; 1 ms looks run out): {:?}; \
+         with lists translated, by the largest awaited (under 8,000 words written, under 16,000, more; one at its close for the heap's views): {:?}",
+        IDLE.iter().enumerate().map(|(i, c)| if i < 6 { c.load(Relaxed) / 1000 } else { c.load(Relaxed) }).collect::<Vec<_>>(),
+        LISTS_STOOD.iter().map(|c| c.load(Relaxed) / 1000).collect::<Vec<_>>()
     );
 }
 

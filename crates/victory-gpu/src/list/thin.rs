@@ -137,6 +137,7 @@ impl Front {
         }
         let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
+        recording.words.fetch_add(words.len() as u64, Relaxed);
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
             let mut inner = held(&recording.inner);
@@ -180,6 +181,8 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// yet, and the list of ours it goes to.
 pub(crate) struct Recording {
     kind: u32,
+    /// Words handed over of it so far (diagnostics: [`Recording::standing`]).
+    words: AtomicU64,
     inner: Mutex<Inner>,
     /// Translated to its end.
     done: AtomicBool,
@@ -206,6 +209,7 @@ impl Recording {
     fn new(kind: u32) -> Self {
         Recording {
             kind,
+            words: AtomicU64::new(0),
             inner: Mutex::default(),
             done: AtomicBool::new(false),
             moved: Condvar::new(),
@@ -215,6 +219,16 @@ impl Recording {
 
     pub(crate) fn done(&self) -> bool {
         self.done.load(Acquire)
+    }
+
+    /// Diagnostics, for the line that stands at it (`crate::queue::behind`):
+    /// the words written of it so far, and whether its list of ours stands at
+    /// its close for the pass over the heap's views (`crate::host::aside`).
+    pub(crate) fn standing(&self) -> (u64, bool) {
+        let back = held(&self.inner).back;
+        let at_close = back != 0
+            && super::host_list(back as This).is_some_and(|host| crate::host::aside::waits(std::ptr::from_ref(host) as usize));
+        (self.words.load(Relaxed), at_close)
     }
 
     /// Waits until it is translated.

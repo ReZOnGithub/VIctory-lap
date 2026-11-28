@@ -1371,6 +1371,7 @@ pub(crate) fn log(frames: f64) {
     let chunks = crate::watch::chunk_counts();
     tracing::info!("{}", crate::watch::seen_line(frames));
     tracing::info!("{}", crate::shadow::big_refresh_line(frames));
+    tracing::info!("{}", crate::watch::view_shared_line(frames));
     let mb = |v: f64| v / 1e6;
     let ms = |v: f64| v / 1e3;
     tracing::info!(

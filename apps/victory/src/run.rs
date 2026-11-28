@@ -803,6 +803,18 @@ fn nv_defaults() {
         // "smeared blocks" by trustno1-coder/VIctory-NVIDIA, which leaves it
         // out too). Diagnostics builds only, as the switch is.
         ("VICTORY_SKIP_PIPELINES", "731a39171b568298"),
+        // The submitting thread's waits (boat, in-process A/B runs ab_g1,
+        // ab_g2 and ab_g3, frame medians of 7 s phases fitted): refreshes of
+        // view memory left to an asking of the guards made since the
+        // submission was queued, -1.24 +-0.28 and -1.30 +-0.40 ms a frame;
+        // a wait met by a value we wrote ourselves when a list had run does
+        // not raise its queue's mark, -0.96 +-0.40; the list that brings
+        // copies in the card's memory up to date goes to the queue on the
+        // sending thread, -1.30 +-0.40 and -0.34 +-0.37. The picture the
+        // same (captures cap_base and cap_new: the cutscenes, the boat).
+        ("VICTORY_GUARD_SHARED", "1"),
+        ("VICTORY_VALUE_OURS", "1"),
+        ("VICTORY_SEND_SYNC_BESIDE", "1"),
     ];
     for &(name, value) in SET {
         if std::env::var_os(name).is_none() {

@@ -2136,6 +2136,14 @@ impl ValueWait {
         self.holds_for(u64::from_le_bytes(raw))
     }
 
+    /// Whether memory meets the wait by a value we wrote ourselves when a
+    /// list had run (`crate::queue::value_is_ours`).
+    #[cfg(windows)]
+    pub(crate) fn met_by_ours(&self) -> bool {
+        let (at, bytes) = self.place();
+        at != 0 && crate::queue::value_is_ours(at, bytes, |v| self.holds_for(v))
+    }
+
     /// Where the value waited for is: address and bytes.
     #[cfg(windows)]
     pub(crate) fn place(&self) -> (usize, usize) {

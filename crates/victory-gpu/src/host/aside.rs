@@ -21,6 +21,31 @@ pub(crate) struct Coming(Mutex<Option<Vec<Refresh>>>, std::sync::Condvar);
 /// Since the last frame line: microseconds lists waited at their close.
 pub(crate) static WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The host list that waits at its close now, by address (0: none; the last
+/// to begin, of two).
+static WAITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether the host list at `list` waits at its close now (diagnostics).
+pub(crate) fn waits(list: usize) -> bool {
+    WAITS.load(Ordering::Relaxed) == list
+}
+
+/// The host list at `list` waits at its close from now until what this
+/// returns is dropped.
+pub(crate) fn waiting(list: usize) -> Waiting {
+    WAITS.store(list, Ordering::Relaxed);
+    Waiting(list)
+}
+
+/// See [`waiting`].
+pub(crate) struct Waiting(usize);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let _ = WAITS.compare_exchange(self.0, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
 impl Coming {
     /// What was found.
     pub(crate) fn wait(&self) -> Vec<Refresh> {
