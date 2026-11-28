@@ -366,6 +366,35 @@ pub(crate) fn boost_by(switch: &'static str) {
     }
 }
 
+/// The process's priority class: above normal with `VICTORY_PROCESS_ABOVE=1`
+/// (off unless set; in an A/B run of diagnostics builds that names the
+/// switch: while it is on), so that its threads, the title's among them,
+/// come before those of other programs at normal priority. A browser and a
+/// chat program open beside the title cost 1.5 fps and more at its boat
+/// mission, and from run to run a frame was 2 ms longer or shorter by what
+/// they did. Called when the thread that prepares submissions begins, and
+/// at a frame's end where the switch may change.
+pub(crate) fn process_class() {
+    use windows_sys::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, NORMAL_PRIORITY_CLASS, SetPriorityClass};
+    static WAS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+    static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(feature = "diagnostics")]
+    let picked = crate::ab::pick("VICTORY_PROCESS_ABOVE");
+    #[cfg(not(feature = "diagnostics"))]
+    let picked: Option<bool> = None;
+    let on = picked.unwrap_or_else(|| *SET.get_or_init(|| std::env::var_os("VICTORY_PROCESS_ABOVE").is_some_and(|v| v == "1")));
+    if WAS.swap(u8::from(on), std::sync::atomic::Ordering::Relaxed) == u8::from(on) {
+        return;
+    }
+    // (Left as it was found if the switch was never on.)
+    if !on && picked.is_none() {
+        return;
+    }
+    // SAFETY: our own process.
+    let ok = unsafe { SetPriorityClass(GetCurrentProcess(), if on { ABOVE_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS }) };
+    tracing::info!(above_normal = on, ok = ok != 0, "the process's priority class (VICTORY_PROCESS_ABOVE)");
+}
+
 /// Diagnostics: the threads of [`boost_by`] whose switch changes while the
 /// title runs.
 #[cfg(feature = "diagnostics")]
