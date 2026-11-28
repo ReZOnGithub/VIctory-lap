@@ -334,6 +334,66 @@ fn ask(what: &str, from: u32) {
     tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
 }
 
+/// The calling thread, one the thread that prepares submissions waits for
+/// without sharing its work with it, runs above normal as that thread and
+/// its helpers do, unless `switch` is `0` (in an A/B run of diagnostics
+/// builds that names `switch`: while it is on).
+///
+/// The threads that close host lists were such: a close is 0.02 ms of the
+/// driver at the median, 0.2 at nine in ten, but the preparing thread
+/// waited 2.4 ms a frame for them at the title's boat mission, up to 5 ms
+/// at a time, with the closing thread woken and not run meanwhile
+/// (timeline n4: sixteen processors and more threads than that wanting one,
+/// those above normal first).
+pub(crate) fn boost_by(switch: &'static str) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::bit(switch).is_some() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_SET_LIMITED_INFORMATION};
+        // SAFETY: our own thread; the handle stays open.
+        let thread = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
+        if !thread.is_null() {
+            SWITCHED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, switch));
+        }
+        let on = crate::ab::pick(switch) == Some(true);
+        // SAFETY: the calling thread's own priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), i32::from(on)) };
+        return;
+    }
+    if std::env::var_os(switch).is_none_or(|v| v != "0") {
+        // SAFETY: the calling thread's own priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), 1) };
+    }
+}
+
+/// Diagnostics: the threads of [`boost_by`] whose switch changes while the
+/// title runs.
+#[cfg(feature = "diagnostics")]
+static SWITCHED: std::sync::Mutex<Vec<(usize, &'static str)>> = std::sync::Mutex::new(Vec::new());
+
+/// Diagnostics: the priorities of [`SWITCHED`] as their switches are now;
+/// called at each frame's end (a comparison and no more while none changed).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn settle_switched() {
+    use windows_sys::Win32::System::Threading::SetThreadPriority;
+    static WAS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let threads = SWITCHED.lock().unwrap_or_else(|e| e.into_inner());
+    if threads.is_empty() {
+        return;
+    }
+    let mut now = 0u64;
+    for (n, &(_, switch)) in threads.iter().enumerate().take(64) {
+        now |= u64::from(crate::ab::pick(switch) == Some(true)) << n;
+    }
+    if WAS.swap(now, std::sync::atomic::Ordering::Relaxed) == now {
+        return;
+    }
+    for &(thread, switch) in threads.iter() {
+        // SAFETY: a handle kept open.
+        unsafe { SetThreadPriority(thread as _, i32::from(crate::ab::pick(switch) == Some(true))) };
+    }
+}
+
 /// Diagnostics: our threads that asked ([`ask`]), each with its level and
 /// the level up to which threads are above normal by `VICTORY_BOOST`.
 #[cfg(feature = "diagnostics")]

@@ -923,6 +923,12 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 
 /// Whether it is on (`VICTORY_ASK_MARKS=1`, or with `VICTORY_WARM=1`; off).
 fn ask_marks() -> bool {
+    // Diagnostics: on and off while the title runs (`crate::ab`): the early
+    // thread asks what submissions wanted, or not; nothing else depends on it.
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_ASK_MARKS") {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_MARKS").is_some_and(|v| v == "1") || crate::host::warm_on())
 }

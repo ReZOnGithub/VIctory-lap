@@ -3333,7 +3333,11 @@ fn closer() -> &'static Closer {
         let rx = std::sync::Arc::new(Mutex::new(rx));
         for i in 0..4 {
             let rx = rx.clone();
-            let _ = std::thread::Builder::new().name(format!("victory-close-{i}")).spawn(move || loop {
+            let _ = std::thread::Builder::new().name(format!("victory-close-{i}")).spawn(move || {
+                // (The thread that prepares submissions waits for a list's
+                // close: `HostList::wait_closed`.)
+                crate::cores::boost_by("VICTORY_BOOST_CLOSE");
+                loop {
                 let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
                 let Ok(Closing { list, done }) = next else { return };
                 // SAFETY: an open list of ours that nothing else records into.
@@ -3342,6 +3346,7 @@ fn closer() -> &'static Closer {
                 }
                 *done.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
                 done.1.notify_all();
+                }
             });
         }
         Closer(Mutex::new(tx))
