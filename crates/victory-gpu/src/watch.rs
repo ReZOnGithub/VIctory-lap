@@ -74,8 +74,11 @@ impl Shard {
         let before = self.written.get(&page).copied().unwrap_or(0);
         self.written.insert(page, before.max(now));
         if note_chunks() != Chunks::Off {
-            let most = self.chunks.entry(page / CHUNK).or_insert(0);
-            *most = (*most).max(before.max(now));
+            let chunk = self.chunks.entry(page / CHUNK).or_default();
+            chunk.most = chunk.most.max(before.max(now));
+            // (Every note counts, whether it raised anything or not: what a
+            // copy saw of the chunk holds only while this stays.)
+            chunk.notes += 1;
         }
         if parts == WHOLE || !parts_on() {
             if now >= before {
@@ -92,6 +95,22 @@ impl Shard {
             }
         }
         before
+    }
+
+    /// The notes of pages `[from, to)` (in this part) in page order onto
+    /// `out`, but those of the chunks `skip` names by their highest note.
+    fn extend_where(&self, from: usize, to: usize, skip: &Skip<'_>, out: &mut Vec<(usize, u64)>) {
+        for chunk in from / CHUNK..=(to.max(from + 1) - 1) / CHUNK {
+            let (lo, hi) = (from.max(chunk * CHUNK), to.min((chunk + 1) * CHUNK));
+            if lo >= hi {
+                continue;
+            }
+            let most = self.chunks.get(&chunk).map_or(0, |c| c.most);
+            if skip(chunk, most) {
+                continue;
+            }
+            out.extend(self.written.range(lo..hi).map(|(&p, &w)| (p, w)));
+        }
     }
 
     /// The parts of `page` written by an asking after `taken`.
@@ -150,7 +169,41 @@ struct Shard {
     /// only writer of `written`, and notes only go up, so it stays exact. A
     /// chunk of `CHUNK` pages lies in one part (`CHUNK` divides the
     /// `1 << SHARD_SHIFT` pages of a piece).
-    chunks: std::collections::HashMap<usize, u64, std::hash::BuildHasherDefault<PageHash>>,
+    chunks: std::collections::HashMap<usize, ChunkNote, std::hash::BuildHasherDefault<PageHash>>,
+}
+
+/// A chunk's entry in [`Shard::chunks`].
+#[derive(Clone, Copy, Default)]
+struct ChunkNote {
+    /// The highest note of its pages.
+    most: u64,
+    /// How many notes of its pages there were ([`chunk_seen`]): a copy that
+    /// found every page of the chunk taken after its note knows it still is
+    /// while this has not moved and none of its takes went down.
+    notes: u64,
+}
+
+/// Whether [`nothing_new`] also passes over a chunk by what this copy saw
+/// of it (`VICTORY_CHUNK_SEEN=1`; off by default, A/B-able): by the lowest
+/// take of the pages asked about (not of the whole chunk), and by the
+/// chunk's count of notes when the copy last found all of its pages current
+/// ([`ChunkNote::notes`]). `VICTORY_NOTE_CHUNKS=check` walks those too and
+/// counts disagreements.
+///
+/// Why chunks were walked (run p14, 5,007 of 10,178 a frame): a chunk's
+/// lowest take is that of its oldest page, and a page nothing wrote is never
+/// taken again. So a chunk whose pages were taken at two refreshes (the
+/// ring of the title's heap, where its writing stood at a refresh), or a
+/// range of a few pages in a chunk the copy never took whole (a buffer view
+/// in a big buffer: the chunk's lowest is 0), stayed walked page by page
+/// for good, the journal's map walked each time.
+pub(crate) fn chunk_seen() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_CHUNK_SEEN") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CHUNK_SEEN").is_some_and(|v| v == "1"))
 }
 
 /// Pages to a chunk of [`Shard::chunks`] and of a copy's lowest takes
@@ -259,6 +312,23 @@ impl Notes {
         out
     }
 
+    /// [`Notes::range`], leaving out the chunks `skip` names ([`Skip`]).
+    fn range_where(&self, first: usize, last: usize, skip: Option<&Skip<'_>>) -> Vec<(usize, u64)> {
+        let Some(skip) = skip else {
+            return self.range(first, last);
+        };
+        match pieces(first, last) {
+            Some(pieces) => {
+                let mut out = Vec::new();
+                for (from, to) in pieces {
+                    self.read(shard_of(from)).extend_where(from, to, skip, &mut out);
+                }
+                out
+            }
+            None => self.range(first, last),
+        }
+    }
+
     /// The parts `shards` (a bit each), held until dropped: for writing
     /// (`write`) or reading. Taken in order: whoever waits for a part holds
     /// only lower ones, so no two holders wait for each other.
@@ -326,6 +396,23 @@ impl Held<'_> {
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let at = self.place(page);
         self.write[at].note(page, parts, now)
+    }
+
+    /// [`Held::range`], leaving out the chunks `skip` names ([`Skip`]).
+    fn range_where(&self, first: usize, last: usize, skip: Option<&Skip<'_>>) -> Vec<(usize, u64)> {
+        let Some(skip) = skip else {
+            return self.range(first, last);
+        };
+        match pieces(first, last) {
+            Some(pieces) => {
+                let mut out = Vec::new();
+                for (from, to) in pieces {
+                    self.shard(from).extend_where(from, to, skip, &mut out);
+                }
+                out
+            }
+            None => self.range(first, last),
+        }
     }
 
     /// The notes of pages `[first, last)` in page order; their parts held.
@@ -1874,18 +1961,56 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_where(start, end, guarded, None)
+}
+
+/// Chunks an answer may leave out ([`writes_where`]): called with a chunk
+/// (page / [`CHUNK`]) and the highest note of its pages.
+pub(crate) type Skip<'a> = dyn Fn(usize, u64) -> bool + 'a;
+
+/// Whether a refresh's answer leaves out the notes of the chunks its copy
+/// holds as they are (`VICTORY_ANSWER_CHUNKS`: `1` on, `check` builds the
+/// whole answer and counts the pages the shorter one would have missed; off
+/// by default, A/B-able): those whose highest note is no later than the
+/// copy's lowest take of them. Only with [`note_chunks`].
+///
+/// An answer held every note of its range: for the title's 174 MB heap,
+/// refreshed whole some 23 times a frame, ~1,270 notes each, built with
+/// the range's parts of the journal held (for writing, when the asking
+/// found something), 1.9 ms a frame in `Held::range` and 1.4 ms of other
+/// threads waiting for those parts (run cs1), on the refresh the
+/// submitting thread waits for. The refresh needs only the pages written
+/// since their take; in a chunk whose every note is older than every take
+/// there are none.
+pub(crate) fn answer_chunks() -> Chunks {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_ANSWER_CHUNKS") {
+        return if on && note_chunks() != Chunks::Off { Chunks::On } else { Chunks::Off };
+    }
+    static ON: std::sync::OnceLock<Chunks> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| match std::env::var("VICTORY_ANSWER_CHUNKS").as_deref() {
+        Ok("1") => Chunks::On,
+        Ok("check") | Ok("=check") => Chunks::Check,
+        _ => Chunks::Off,
+    });
+    if note_chunks() == Chunks::Off { Chunks::Off } else { on }
+}
+
+/// [`writes`], whose answer leaves out the notes of the chunks `skip` names
+/// (for a refresh: chunks its copy holds as they are, [`answer_chunks`]).
+pub(crate) fn writes_where(start: usize, end: usize, guarded: bool, skip: Option<&Skip<'_>>) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Asked ahead with the submission's other ranges: the journal has it.
     // (The standing number changes only with the journal held alone, so its
     // notes are all in: a part at a time will do.)
-    let ahead = |j: &Journal| j.ahead.holds(first, last).then(|| (j.ahead_asked, j.notes.range(first, last)));
+    let ahead = |j: &Journal| j.ahead.holds(first, last).then(|| (j.ahead_asked, j.notes.range_where(first, last, skip)));
     // A fresh number and the notes of the range, its parts held meanwhile
     // (renderer port #7, switch or not: who notes shared takes its number
     // holding the parts it notes in).
     let fresh = || {
         let j = journal();
         let held = j.notes.hold(shards_of(first, last), false);
-        (next_asking(), held.range(first, last))
+        (next_asking(), held.range_where(first, last, skip))
     };
     if let Some(known) = ahead(&journal()) {
         return Some(known);
@@ -1974,14 +2099,14 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             held.note(page, parts, now);
         }
         port7_count(P7_SHARED_NOTES, 1);
-        (now, held.range(first, last))
+        (now, held.range_where(first, last, skip))
     } else {
         let mut j = journal_mut();
         let now = next_asking();
         for &(page, parts) in &pages {
             j.notes.note(page, parts, now);
         }
-        (now, j.notes.range(first, last))
+        (now, j.notes.range_where(first, last, skip))
     };
     // Noted: what the guards made clean of it is known by its bits from
     // now on. (The range is still held: no other asking of any of it came
@@ -2006,20 +2131,110 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// for a chunk with a page never taken or a page outside the copy (empty:
 /// not known). A chunk whose highest note is no higher than that, or than
 /// `ranged`, is passed over whole; the others are walked page by page.
-pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], chunk_taken: &[u64], ranged: u64) -> bool {
+///
+/// `seen` ([`chunk_seen`]): per chunk as `chunk_taken`, 1 + the chunk's
+/// count of notes ([`ChunkNote::notes`]) when every page of it was last found
+/// taken after its note, 0 for none; kept here. The copy clears a chunk's
+/// entry when one of its takes goes down (`Copied::set`).
+pub(crate) fn nothing_new(
+    start: usize,
+    end: usize,
+    base: usize,
+    copied: &[u64],
+    chunk_taken: &[u64],
+    seen: &mut [u64],
+    ranged: u64,
+) -> bool {
     match note_chunks() {
         Chunks::Off => nothing_new_pages(start, end, base, copied, ranged),
         _ if chunk_taken.is_empty() => nothing_new_pages(start, end, base, copied, ranged),
-        Chunks::On => nothing_new_chunks(start, end, base, copied, chunk_taken, ranged, false),
-        Chunks::Check => nothing_new_chunks(start, end, base, copied, chunk_taken, ranged, true),
+        Chunks::On => nothing_new_chunks(start, end, base, copied, chunk_taken, seen, ranged, false),
+        Chunks::Check => nothing_new_chunks(start, end, base, copied, chunk_taken, seen, ranged, true),
     }
+}
+
+/// Since the last line ([`chunk_seen`]): chunks passed over by the lowest
+/// take of the pages asked about, by what the copy saw of them; chunks
+/// walked that held nothing new (of them, how many the copy now knows as
+/// seen) and that held something.
+static SEEN_COUNTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Diagnostics: by copy (its first page), the chunks [`nothing_new`] walked
+/// that held nothing new and that held something; a slot each, the first
+/// copies to come (cleared at each line).
+#[cfg(feature = "diagnostics")]
+static WALKED_BY: [(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64); 64] = [const {
+    (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0))
+}; 64];
+
+#[cfg(feature = "diagnostics")]
+fn walked_by(base: usize, fine: u64, stale: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if fine + stale == 0 {
+        return;
+    }
+    let key = base + 1;
+    let mut at = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize;
+    for _ in 0..8 {
+        let slot = &WALKED_BY[at % 64];
+        let was = slot.0.load(Relaxed);
+        if was == key || (was == 0 && slot.0.compare_exchange(0, key, Relaxed, Relaxed).map_or_else(|now| now == key, |_| true)) {
+            slot.1.fetch_add(fine, Relaxed);
+            slot.2.fetch_add(stale, Relaxed);
+            return;
+        }
+        at += 1;
+    }
+}
+
+/// For the frame line: [`SEEN_COUNTS`] and the copies with the most chunks
+/// walked ([`WALKED_BY`]), per frame.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn seen_line(frames: f64) -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let c: Vec<f64> = SEEN_COUNTS.iter().map(|n| n.swap(0, Relaxed) as f64 / frames).collect();
+    let mut by: Vec<(usize, u64, u64)> = WALKED_BY
+        .iter()
+        .filter_map(|s| {
+            let key = s.0.swap(0, Relaxed);
+            let (fine, stale) = (s.1.swap(0, Relaxed), s.2.swap(0, Relaxed));
+            (key != 0).then(|| ((key - 1) * PAGE, fine, stale))
+        })
+        .collect();
+    by.sort_unstable_by_key(|b| std::cmp::Reverse(b.1 + b.2));
+    let top: Vec<String> = by
+        .iter()
+        .take(8)
+        .map(|(at, fine, stale)| format!("{at:#x} {:.0}+{:.0}", *fine as f64 / frames, *stale as f64 / frames))
+        .collect();
+    format!(
+        "chunks by what the copy saw (VICTORY_CHUNK_SEEN={}): {:.0} passed over by the pages' own lowest take, {:.0} as seen; \
+         walked {:.0} with nothing new ({:.0} of them seen from now on), {:.0} with something; walked by copy (nothing new+something): {}",
+        u8::from(chunk_seen()),
+        c[0],
+        c[1],
+        c[2],
+        c[3],
+        c[4],
+        top.join(", ")
+    )
 }
 
 /// [`nothing_new`] by chunks ([`note_chunks`]). With `check`, a chunk passed
 /// over is walked too, under the same lock (so that no note that comes
 /// between makes a difference), a disagreement is counted and said, and the
 /// answer is the walk's.
-fn nothing_new_chunks(start: usize, end: usize, base: usize, copied: &[u64], chunk_taken: &[u64], ranged: u64, check: bool) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn nothing_new_chunks(
+    start: usize,
+    end: usize,
+    base: usize,
+    copied: &[u64],
+    chunk_taken: &[u64],
+    seen: &mut [u64],
+    ranged: u64,
+    check: bool,
+) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let known = published(start, end);
     #[cfg(feature = "diagnostics")]
@@ -2039,6 +2254,9 @@ fn nothing_new_chunks(start: usize, end: usize, base: usize, copied: &[u64], chu
             && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged));
     };
     let (mut skipped, mut walked, mut differing) = (0u64, 0u64, 0u64);
+    let seen_on = chunk_seen() && seen.len() == chunk_taken.len();
+    // ([`SEEN_COUNTS`], and walked by copy: nothing new, something.)
+    let mut counts = [0u64; 5];
     let mut same = true;
     'pieces: for (from, to) in pieces {
         let s = j.notes.read(shard_of(from));
@@ -2049,8 +2267,10 @@ fn nothing_new_chunks(start: usize, end: usize, base: usize, copied: &[u64], chu
             // it for the range.
             let by_pages =
                 || (ranged != 0 || !taken.contains(&0)) && s.written.range(lo..hi).all(|(&p, &w)| w <= taken[p - lo].max(ranged));
-            let least = chunk.checked_sub(base / CHUNK).and_then(|c| chunk_taken.get(c)).copied().unwrap_or(0);
-            let most = s.chunks.get(&chunk).copied().unwrap_or(0);
+            let index = chunk.checked_sub(base / CHUNK);
+            let least = index.and_then(|c| chunk_taken.get(c)).copied().unwrap_or(0);
+            let note = s.chunks.get(&chunk).copied().unwrap_or_default();
+            let most = note.most;
             // Every note of the chunk is at most `most`, every take at least
             // `least`; and `least` is 0 if a page was never taken.
             if (least != 0 || ranged != 0) && most <= least.max(ranged) {
@@ -2061,14 +2281,74 @@ fn nothing_new_chunks(start: usize, end: usize, base: usize, copied: &[u64], chu
                 }
                 continue;
             }
+            if seen_on {
+                // The lowest take of the pages asked about: every note of the
+                // chunk, theirs among them, is at most `most`.
+                let local = taken.iter().copied().min().unwrap_or(0);
+                let by_local = (local != 0 || ranged != 0) && most <= local.max(ranged);
+                // Every page of the chunk was found taken after its note when
+                // the chunk had had as many notes as now (and no take of it
+                // went down since, which clears the entry).
+                let by_seen = !by_local && index.and_then(|c| seen.get(c)) == Some(&(note.notes + 1));
+                if by_local || by_seen {
+                    skipped += 1;
+                    counts[if by_local { 0 } else { 1 }] += 1;
+                    if check && !by_pages() {
+                        differing += 1;
+                        same = false;
+                    }
+                    continue;
+                }
+            }
             walked += 1;
-            if !by_pages() {
+            // The chunk's pages, if all of them are in the copy.
+            let whole = (chunk * CHUNK)
+                .checked_sub(base)
+                .filter(|&at| seen_on && at + CHUNK <= copied.len())
+                .and_then(|at| Some((index?, &copied[at..at + CHUNK])));
+            let fine = match whole {
+                Some((index, all)) => {
+                    // Walked whole: the range's answer, and whether every page
+                    // of the chunk is current (then seen as such).
+                    let lo_c = chunk * CHUNK;
+                    let mut fine = ranged != 0 || !taken.contains(&0);
+                    let mut all_current = !all.contains(&0);
+                    for (&p, &w) in s.written.range(lo_c..lo_c + CHUNK) {
+                        let t = all[p - lo_c];
+                        if w > t {
+                            all_current = false;
+                            if (lo..hi).contains(&p) && w > t.max(ranged) {
+                                fine = false;
+                                break;
+                            }
+                        }
+                    }
+                    if fine && all_current {
+                        seen[index] = note.notes + 1;
+                        counts[3] += 1;
+                    }
+                    fine
+                }
+                None => by_pages(),
+            };
+            counts[if fine { 2 } else { 4 }] += 1;
+            if !fine {
                 same = false;
                 if !check {
                     break 'pieces;
                 }
             }
         }
+    }
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        for (n, c) in SEEN_COUNTS.iter().zip(counts) {
+            if c != 0 {
+                n.fetch_add(c, Relaxed);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        walked_by(base, counts[2], counts[4]);
     }
     if differing != 0 {
         let n = CHUNK_COUNTS[2].fetch_add(differing, std::sync::atomic::Ordering::Relaxed) + differing;

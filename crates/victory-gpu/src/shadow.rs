@@ -38,6 +38,10 @@ use crate::watch::PAGE;
 struct Copied {
     pages: Vec<u64>,
     chunk_taken: Vec<u64>,
+    /// Per chunk as `chunk_taken`: what [`crate::watch::nothing_new`] saw of
+    /// it (`VICTORY_CHUNK_SEEN`), 0 for nothing. Cleared here when a take of
+    /// the chunk goes down, whether the switch is on or not.
+    seen: Vec<u64>,
     /// `base % CHUNK`: the place in its chunk of the copy's first page.
     lead: usize,
 }
@@ -47,17 +51,29 @@ impl Copied {
         use crate::watch::CHUNK;
         let lead = base % CHUNK;
         let chunks = if crate::watch::note_chunks() == crate::watch::Chunks::Off || pages == 0 { 0 } else { (lead + pages).div_ceil(CHUNK) };
-        Copied { pages: vec![0; pages], chunk_taken: vec![0; chunks], lead }
+        Copied { pages: vec![0; pages], chunk_taken: vec![0; chunks], seen: vec![0; chunks], lead }
     }
 
     /// Page `i` (from the copy's first) was taken after asking `at`.
     fn set(&mut self, i: usize, at: u64) {
-        self.pages[i] = at;
-        if let Some(least) = self.chunk_taken.get_mut((self.lead + i) / crate::watch::CHUNK)
+        let was = std::mem::replace(&mut self.pages[i], at);
+        let c = (self.lead + i) / crate::watch::CHUNK;
+        if at < was
+            && let Some(seen) = self.seen.get_mut(c)
+        {
+            *seen = 0;
+        }
+        if let Some(least) = self.chunk_taken.get_mut(c)
             && at < *least
         {
             *least = at;
         }
+    }
+
+    /// [`crate::watch::nothing_new`] of pages `[start, end)` with these takes
+    /// (`base`: the copy's first page).
+    fn nothing_new(&mut self, start: usize, end: usize, base: usize, ranged: u64) -> bool {
+        crate::watch::nothing_new(start, end, base, &self.pages, &self.chunk_taken, &mut self.seen, ranged)
     }
 
     /// The chunks of pages `[from, to)` (from the copy's first) made exact.
@@ -1588,6 +1604,51 @@ mod difference_tests {
         assert_eq!(first_difference(&b, &a), Some(32));
         assert_eq!(last_difference(&a, &b), Some(64));
     }
+}
+
+/// Diagnostics: refreshes of ranges of [`BIG_REFRESH`] or more that asked
+/// ([`Shadow::update_free`]), since the last line: refreshes, nanoseconds
+/// asking (`crate::watch::writes`), going over the pages, taking; bytes
+/// taken; pages taken again; refreshes of guarded memory; notes in the
+/// answers.
+#[cfg(feature = "diagnostics")]
+static BIG: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// See [`BIG`]: 16 MiB.
+#[cfg(feature = "diagnostics")]
+const BIG_REFRESH: usize = 16 << 20;
+
+/// Refreshes of this many bytes or more ask for an answer without the
+/// chunks their copy holds (`VICTORY_ANSWER_CHUNKS`): 4 MiB.
+const ANSWER_MIN: usize = 4 << 20;
+
+/// Since the last line (`VICTORY_ANSWER_CHUNKS`): refreshes that took a
+/// shorter answer, those that asked again for the whole one (a take went
+/// down meanwhile), and with `=check` pages to take that the shorter one
+/// would have missed.
+static ANSWERED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// For the frame line: [`BIG`] per frame.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn big_refresh_line(frames: f64) -> String {
+    let c: Vec<f64> = BIG.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let a: Vec<u64> = ANSWERED.iter().map(|n| n.swap(0, Ordering::Relaxed)).collect();
+    format!(
+        "shorter answers (VICTORY_ANSWER_CHUNKS) per frame: {:.1} taken, {:.2} asked again whole; {} pages they would have missed (=check, since the last line); \
+         refreshes of ranges of 16 MiB or more per frame: {:.1} ({:.1} of guarded memory), {:.2} ms asking, {:.2} ms going over \
+         the pages ({:.0} notes in the answers), {:.2} ms taking {:.2} MB ({:.0} pages taken again)",
+        a[0] as f64 / frames,
+        a[1] as f64 / frames,
+        a[2],
+        c[0],
+        c[6],
+        c[1] / 1e6,
+        c[2] / 1e6,
+        c[7],
+        c[3] / 1e6,
+        c[4] / 1e6,
+        c[5]
+    )
 }
 
 /// The unit shader writes are looked for and put back in.
@@ -4249,8 +4310,8 @@ impl Shadow {
             // the range).
             if under_stamp() {
                 let same = {
-                    let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                    crate::watch::nothing_new(a, e, base, &copied.pages, &copied.chunk_taken, 0)
+                    let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                    copied.nothing_new(a, e, base, 0)
                 };
                 if same {
                     UNDER_VISITS[0].fetch_add(1, Ordering::Relaxed);
@@ -4672,8 +4733,9 @@ impl Shadow {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
             return false;
         }
-        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, &copied.chunk_taken, self.ranged(from, to));
+        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let ranged = self.ranged(from, to);
+        let same = copied.nothing_new(from, to, start / PAGE, ranged);
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -4694,11 +4756,53 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            #[cfg(feature = "diagnostics")]
+            let asking = std::time::Instant::now();
+            // `VICTORY_ANSWER_CHUNKS`: the copy's lowest takes by chunk as
+            // they are now; the answer leaves out the chunks whose highest
+            // note is no later (`copy_stale` makes sure none went down).
+            use crate::watch::{CHUNK, Chunks};
+            let mode = if to - from >= ANSWER_MIN { crate::watch::answer_chunks() } else { Chunks::Off };
+            let least: Vec<u64> = if mode == Chunks::Off {
+                Vec::new()
+            } else {
+                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                copied.chunk_taken.clone()
+            };
+            let first_chunk = self.start as usize / PAGE / CHUNK;
+            let held = |chunk: usize, most: u64| {
+                chunk.checked_sub(first_chunk).and_then(|c| least.get(c)).is_some_and(|&least| least != 0 && most <= least)
+            };
+            let skip = (mode == Chunks::On && !least.is_empty()).then_some(&held as &crate::watch::Skip);
+            if let Some((now, written)) = crate::watch::writes_where(from, to, true, skip) {
+                #[cfg(feature = "diagnostics")]
+                if to - from >= BIG_REFRESH {
+                    BIG[0].fetch_add(1, Ordering::Relaxed);
+                    BIG[1].fetch_add(asking.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    BIG[7].fetch_add(written.len() as u64, Ordering::Relaxed);
+                }
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
-                let copied = self.copy_stale(from, to, now, &written);
+                #[cfg(feature = "diagnostics")]
+                if to - from >= BIG_REFRESH && guarded {
+                    BIG[6].fetch_add(1, Ordering::Relaxed);
+                }
+                let answered = (mode != Chunks::Off && !least.is_empty()).then_some((least.as_slice(), mode == Chunks::Check));
+                let copied = match self.copy_stale_answered(from, to, now, &written, answered) {
+                    Some(copied) => copied,
+                    None => {
+                        // A take went down since: the whole answer.
+                        ANSWERED[1].fetch_add(1, Ordering::Relaxed);
+                        match crate::watch::writes(from, to, true) {
+                            Some((now, written)) => self.copy_stale(from, to, now, &written),
+                            None => {
+                                self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+                                self.copy(from, to)
+                            }
+                        }
+                    }
+                };
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -4781,8 +4885,31 @@ impl Shadow {
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
+        self.copy_stale_answered(from, to, now, written, None).unwrap_or(0)
+    }
+
+    /// [`Shadow::copy_stale`] of an answer made with `answered`
+    /// (`VICTORY_ANSWER_CHUNKS`): the copy's lowest takes by chunk the
+    /// answer left out chunks by, and whether it is whole and only checked.
+    /// `None` (nothing done) if a take of a chunk the answer may have left
+    /// out went down since.
+    fn copy_stale_answered(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)], answered: Option<(&[u64], bool)>) -> Option<usize> {
         let base = self.start as usize / PAGE;
+        #[cfg(feature = "diagnostics")]
+        let walking = std::time::Instant::now();
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let lead = base % crate::watch::CHUNK;
+        let chunk_of = |page: usize| (lead + page - base) / crate::watch::CHUNK;
+        if let Some((least, false)) = answered {
+            // (Each chunk's lowest take only goes down with a take: still at
+            // least what the answer was made with, every take of it is too.)
+            let lowered = (chunk_of(from / PAGE)..=chunk_of((to - 1) / PAGE))
+                .any(|c| least.get(c).is_some_and(|&was| was != 0 && copied.chunk_taken.get(c).is_none_or(|&now| now < was)));
+            if lowered {
+                return None;
+            }
+            ANSWERED[0].fetch_add(1, Ordering::Relaxed);
+        }
         let mut writes = written.iter().peekable();
         // Pages the range holds in part are never noted in `copied`, and
         // were copied again at every refresh of the range, written or not:
@@ -4806,6 +4933,17 @@ impl Shadow {
             };
             let taken = copied[page - base].max(ranged);
             if taken == 0 || write > taken {
+                // `VICTORY_ANSWER_CHUNKS=check`: a page to take in a chunk the
+                // shorter answer could have left out (its note no later than
+                // the chunk's lowest take then): must not be.
+                if let Some((least, true)) = answered
+                    && least.get(chunk_of(page)).is_some_and(|&least| least != 0 && write <= least)
+                {
+                    let n = ANSWERED[2].fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 16 || n.is_power_of_two() {
+                        tracing::warn!(n, page = format_args!("{:#x}", page * PAGE), "answer check: a page to take in a chunk the answer would leave out (VICTORY_ANSWER_CHUNKS=check)");
+                    }
+                }
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -4841,7 +4979,16 @@ impl Shadow {
             copied.recount(from / PAGE - base, last + 1 - base);
         }
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        #[cfg(feature = "diagnostics")]
+        let taking = std::time::Instant::now();
         let bytes = self.take_all(runs);
+        #[cfg(feature = "diagnostics")]
+        if to - from >= BIG_REFRESH {
+            BIG[2].fetch_add(taking.duration_since(walking).as_nanos() as u64, Ordering::Relaxed);
+            BIG[3].fetch_add(taking.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            BIG[4].fetch_add(bytes as u64, Ordering::Relaxed);
+            BIG[5].fetch_add(again_at.len() as u64, Ordering::Relaxed);
+        }
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
@@ -4850,7 +4997,7 @@ impl Shadow {
                 ranged[1] = (from, to, now);
             }
         }
-        bytes
+        Some(bytes)
     }
 
     /// [`Shadow::take`] of `runs` (from, to, known), on several threads if
@@ -5647,8 +5794,9 @@ impl Shadow {
             // (Outside the copy: no refresh of it reads there.)
             return true;
         }
-        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        crate::watch::nothing_new(from, to, start / PAGE, &copied.pages, &copied.chunk_taken, self.ranged(from, to))
+        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let ranged = self.ranged(from, to);
+        copied.nothing_new(from, to, start / PAGE, ranged)
     }
 
     /// `VICTORY_LAND_LAZY=check`: of offsets `[lo, hi)` fetched to `now`

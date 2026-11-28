@@ -196,7 +196,19 @@ pub(crate) fn mode() -> u8 {
 
 /// Per source range (start, length): copies, bytes, microseconds, memory type.
 type Ranges = HashMap<(usize, usize), (u64, u64, u64, u32)>;
-static RANGES: Mutex<Option<Ranges>> = Mutex::new(None);
+/// In parts, a thread to a part (by the order threads first count): one map
+/// for all made the refreshing threads wait for each other, 0.12 ms a frame
+/// of the submitting thread's 0.34 in [`range`] (run p14).
+static RANGES: [Mutex<Option<Ranges>>; 16] = [const { Mutex::new(None) }; 16];
+
+/// This thread's part of [`RANGES`].
+fn ranges_part() -> &'static Mutex<Option<Ranges>> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        static PART: usize = NEXT.fetch_add(1, Relaxed) as usize % 16;
+    }
+    &RANGES[PART.with(|p| *p)]
+}
 
 /// Per range copied whole because its memory is not watched (start,
 /// length): copies and microseconds.
@@ -350,7 +362,7 @@ pub(crate) fn compared(src: usize, len: usize, written: usize) {
 
 /// A copy of `len` bytes from `src` (memory type `kind`) took `us`.
 pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32) {
-    let mut map = RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = ranges_part().lock().unwrap_or_else(|e| e.into_inner());
     let e = map
         .get_or_insert_with(HashMap::new)
         .entry((src, len))
@@ -1357,6 +1369,8 @@ pub(crate) fn log(frames: f64) {
     let faults = faults - FAULTS.swap(faults, Relaxed).min(faults);
     let c: Vec<f64> = (0..COUNTERS).map(|i| taken(i) as f64 / frames).collect();
     let chunks = crate::watch::chunk_counts();
+    tracing::info!("{}", crate::watch::seen_line(frames));
+    tracing::info!("{}", crate::shadow::big_refresh_line(frames));
     let mb = |v: f64| v / 1e6;
     let ms = |v: f64| v / 1e3;
     tracing::info!(
@@ -1651,8 +1665,16 @@ pub(crate) fn log(frames: f64) {
     log_memory();
     #[cfg(feature = "diagnostics")]
     crate::watch::alone_line(frames);
-    let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
+    let mut ranges: Ranges = HashMap::new();
+    for part in &RANGES {
+        for (k, v) in part.lock().unwrap_or_else(|e| e.into_inner()).take().into_iter().flatten() {
+            let e = ranges.entry(k).or_insert((0, 0, 0, v.3));
+            e.0 += v.0;
+            e.1 += v.1;
+            e.2 += v.2;
+        }
+    }
+    let mut ranges: Vec<_> = ranges.into_iter().collect();
     ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));
     // The kind of memory of each range, asked once per address: a question
     // walks the page tables to the end of the pages alike, up to 10 ms in
