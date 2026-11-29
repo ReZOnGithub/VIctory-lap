@@ -1856,10 +1856,90 @@ fn wide(jobs: Vec<Job>) {
     }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
+    let _inside = Inside::new();
     // (This thread takes one itself: no more threads woken than the others.)
     let others = jobs.len() - 1;
     let left = wide_queue(workers, jobs, others);
     wide_help(workers, &left);
+}
+
+thread_local! {
+    /// Whether this thread is in a piece of work of [`wide_each_ends`].
+    static IN_EACH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Spreads of work begun inside a piece of work of [`wide_each_ends`] and
+/// not yet done ([`wide_serve`]).
+static INSIDE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// One of [`INSIDE`], counted while it lives; nothing outside a piece of
+/// work of [`wide_each_ends`].
+struct Inside(bool);
+
+impl Inside {
+    fn new() -> Self {
+        let inside = IN_EACH.get();
+        if inside {
+            INSIDE.fetch_add(1, Ordering::AcqRel);
+        }
+        Inside(inside)
+    }
+}
+
+impl Drop for Inside {
+    fn drop(&mut self) {
+        if self.0 {
+            INSIDE.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Whether the threads of [`wide_each_ends`] run what is queued between two
+/// pieces of their own while a piece of work has spread work of its own
+/// ([`wide_serve`]), and whether a submission's long spans are the first
+/// pieces taken (`crate::host`'s `long_spans_first`)
+/// (`VICTORY_WIDE_SERVE=1`; off by default: not shown to gain; A/B-able).
+///
+/// The span of the title's constants heap is one piece of 2 to 3 ms among
+/// some 4,800 short ones: its guards by one thread, then its copies spread
+/// again. Taken in the order of first touch it was often begun last, and
+/// eight threads waited for it (timeline n6: the preparing thread 1.2 ms a
+/// frame). Taken first with nothing else changed it gained nothing (A/B run
+/// ab_g13: +0.33 +-0.54 ms): the kept threads were in their loops over the
+/// short spans and did not look at the queue its copies went to. With the
+/// queue looked at as well (this switch) the one run made of it did not
+/// tell: +0.27 +-0.52 ms (ab_g14, on a PC busy with other work, its frames
+/// 38 to 44 ms). Off until a run on a quiet PC says more.
+pub(crate) fn wide_serve_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_WIDE_SERVE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_SERVE").is_some_and(|v| v == "1"))
+}
+
+/// Between two pieces of work of [`wide_each_ends`]: runs what is queued
+/// while a piece of work has spread work of its own and waits for it
+/// ([`wide_serve_on`]).
+fn wide_serve(workers: &'static Workers, on: bool) {
+    while on && INSIDE.load(Ordering::Acquire) > 0 && workers.there.load(Ordering::Acquire) > 0 {
+        let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        match job {
+            Some(job) => {
+                workers.there.fetch_sub(1, Ordering::AcqRel);
+                job()
+            }
+            None => break,
+        }
+    }
+}
+
+/// `work(i)`, as a piece of work of [`wide_each_ends`] ([`IN_EACH`]).
+fn each_piece(work: &impl Fn(usize), i: usize) {
+    let was = IN_EACH.replace(true);
+    work(i);
+    IN_EACH.set(was);
 }
 
 /// [`wide`], with `own` run on this thread first, outside the queue: all of
@@ -1872,6 +1952,7 @@ fn wide_with(jobs: Vec<Job>, own: impl FnOnce()) {
     }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
+    let _inside = Inside::new();
     let others = jobs.len();
     let left = wide_queue(workers, jobs, others);
     own();
@@ -2006,6 +2087,8 @@ fn wide_each_ends(n: usize, work: impl Fn(usize) + Send + Sync + 'static) -> [u6
     let few = false;
     let kept = if few { wide_threads().min(4) } else { wide_threads() };
     let threads = (kept + 1).min(n);
+    let serve = wide_serve_on();
+    let pool = workers();
     // The kept threads' part: from the front.
     let jobs: Vec<Job> = (1..threads)
         .map(|_| {
@@ -2020,7 +2103,8 @@ fn wide_each_ends(n: usize, work: impl Fn(usize) + Send + Sync + 'static) -> [u6
                     // (front < back <= u32::MAX: no carry into the back.)
                     match ends.compare_exchange_weak(was, was + 1, Ordering::Relaxed, Ordering::Relaxed) {
                         Ok(_) => {
-                            work(front as usize);
+                            each_piece(&*work, front as usize);
+                            wide_serve(pool, serve);
                             was = ends.load(Ordering::Relaxed);
                         }
                         Err(now) => was = now,
@@ -2043,7 +2127,8 @@ fn wide_each_ends(n: usize, work: impl Fn(usize) + Send + Sync + 'static) -> [u6
             }
             match ends.compare_exchange_weak(was, was - (1 << 32), Ordering::Relaxed, Ordering::Relaxed) {
                 Ok(_) => {
-                    work((back - 1) as usize);
+                    each_piece(&*work, (back - 1) as usize);
+                    wide_serve(pool, serve);
                     was = ends.load(Ordering::Relaxed);
                 }
                 Err(now) => was = now,

@@ -285,6 +285,9 @@ impl<W: Work> Lane<W> {
         // Since when it stands at something with entries in the line.
         let mut standing: Option<Instant> = None;
         loop {
+            // Whether a sleep at what it stands at was ended by a call of
+            // ours ([`stand_respin`]).
+            let mut woken = false;
             let (asked, limit) = {
                 let mut state = self.lock();
                 while state.asked == state.served {
@@ -330,12 +333,21 @@ impl<W: Work> Lane<W> {
                             IDLE[6].fetch_add(1, Relaxed);
                             break;
                         }
+                        woken = true;
                     }
                 }
                 (state.asked, state.next)
             };
             if self.look(limit) {
                 standing = None;
+            } else if woken
+                && stand_respin()
+                && let Some(since) = standing.as_mut()
+            {
+                // Something moved and it stands where it stood: it looks
+                // awake again for a millisecond.
+                IDLE[7].fetch_add(1, Relaxed);
+                *since = Instant::now().checked_sub(stand_spin().saturating_sub(Duration::from_millis(1))).unwrap_or(*since);
             }
             let mut state = self.lock();
             state.served = state.served.max(asked);
@@ -532,8 +544,9 @@ pub(crate) static JOIN_END: [std::sync::atomic::AtomicU64; 8] = [const { std::sy
 /// Microseconds the line's thread stood, since the start: with the line
 /// empty; then with its oldest entry another kind, a fence wait, a value
 /// wait, lists being translated, a submission or present; and the 1 ms
-/// looks that ran out.
-pub(crate) static IDLE: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+/// looks that ran out; and the times it looked awake again after a call
+/// of ours that did not move it ([`stand_respin`]).
+pub(crate) static IDLE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// Microseconds the line's thread stood with lists being translated, since
 /// the start, by the most words written of one not yet translated: under
@@ -544,6 +557,31 @@ pub(crate) static LISTS_STOOD: [std::sync::atomic::AtomicU64; 4] = [const { std:
 /// How long the line's thread looks again awake when it stands at
 /// something (`VICTORY_STAND_SPIN_US`, 3000 unless set; 0: a look every
 /// millisecond, as before).
+/// Whether the line's thread, asleep at what it stands at and woken by a
+/// call of ours that did not move it, looks awake again for a millisecond
+/// before it sleeps (`VICTORY_STAND_RESPIN=0`: it sleeps at once, as before;
+/// A/B-able).
+///
+/// After [`stand_spin`] it sleeps a millisecond at a time. What wakes it
+/// then is mostly a flight that landed, and what it stands at a value the
+/// title's processor writes a moment after that, with no call of ours: it
+/// was seen when the next millisecond ran out (0.75 of them a frame at the
+/// title's boat mission, run ab_g12).
+///
+/// A/B run ab_g14 (a PC busy with other work): the thread stood at value
+/// waits 1.9 and 1.7 ms a frame with it against 2.3 and 2.7 without, at
+/// lists being translated 0.13 against 0.45 and 0.28, and 0.31 looks of a
+/// millisecond ran out a frame against 1.05 and 1.19. The frame's length
+/// did not tell in that run: +0.15 +-0.52 ms.
+fn stand_respin() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_STAND_RESPIN") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STAND_RESPIN").is_none_or(|v| v != "0"))
+}
+
 fn stand_spin() -> Duration {
     static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     Duration::from_micros(*US.get_or_init(|| number("VICTORY_STAND_SPIN_US").map_or(3000, |n| n as u64)))

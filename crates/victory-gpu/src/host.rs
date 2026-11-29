@@ -10481,6 +10481,16 @@ fn own_heaps_unsynced() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_OWN_HEAPS_SYNCED").is_none_or(|v| v != "1"))
 }
 
+/// Bytes from which a span of [`Batch::refresh_spans`] is a long one.
+const LONG_SPAN: usize = 1 << 20;
+
+/// Whether the long spans of a submission's refreshes in front are the
+/// first pieces of work the kept threads take, the longest first: with
+/// `crate::shadow::wide_serve_on`, which says why (`VICTORY_WIDE_SERVE`).
+fn long_spans_first() -> bool {
+    crate::shadow::wide_serve_on()
+}
+
 /// What a closed list's steps say of its refreshes, kept with them
 /// ([`list_fronts`]): its part of what a submission refreshes in front
 /// ([`list_front`]), and per copy the span of all its refreshes, which is
@@ -11262,14 +11272,32 @@ impl Batch {
         if crate::shadow::wide_two_ends() {
             due.sort_by_key(|staging| std::cmp::Reverse(staging.bytes()));
         }
+        // And the long spans ahead of the textures, the longest first
+        // (`long_spans_first`): `long` of them.
+        let mut long = 0;
+        if crate::shadow::wide_two_ends() && long_spans_first() {
+            for i in 0..spans.len() {
+                if spans[i].2 - spans[i].1 >= LONG_SPAN {
+                    spans.swap(long, i);
+                    long += 1;
+                }
+            }
+            spans[..long].sort_by_key(|s| std::cmp::Reverse(s.2 - s.1));
+        }
         // (`crate::watch::view_shared`: by this submission's mark, on
         // whichever thread.)
         let mark = crate::watch::view_mark();
         let _split = crate::shadow::wide_each_split(spans.len() + due.len(), move |i| {
-            // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
-                due[i].refresh();
-                return;
+            // The long spans first, then the textures: they are the longer
+            // pieces.
+            let i = if i < long {
+                i
+            } else {
+                let Some(rest) = (i - long).checked_sub(due.len()) else {
+                    due[i - long].refresh();
+                    return;
+                };
+                rest + long
             };
             let _marked = crate::watch::view_marked(mark);
             let (shadow, from, to) = &spans[i];
