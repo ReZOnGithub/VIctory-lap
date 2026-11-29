@@ -302,6 +302,30 @@ impl Pool {
         }
     }
 
+    /// Runs pieces of the batch under way, if there is one, on this thread
+    /// too, as a helper of the pool's runs them, until none is left to begin.
+    /// How many it ran.
+    fn lend(&self) -> u64 {
+        let mut ran_here = 0;
+        let mut state = self.state();
+        loop {
+            let Some((work, i)) = take(&mut state) else {
+                return ran_here;
+            };
+            state.running += 1;
+            drop(state);
+            // SAFETY: counted in `running`, so `each` has not returned.
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) }));
+            ran_here += 1;
+            state = self.state();
+            state.running -= 1;
+            state.panicked |= ran.is_err();
+            if state.running == 0 {
+                self.idle.notify_all();
+            }
+        }
+    }
+
     /// Calls `f` with every number below `count`, on the pool's threads and
     /// this one, and returns when every call has.
     fn each(&self, count: usize, f: &(dyn Fn(usize) + Sync)) {
@@ -383,13 +407,24 @@ pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
 /// bytes, are others than those for the views picked by index: submissions
 /// wait for the first, lists for the second, and each kept the other waiting.
 pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync)) {
+    view_pool(records).each(count, f);
+}
+
+/// The pool of [`each_view`].
+fn view_pool(records: bool) -> &'static Pool {
     static POOLS: [OnceLock<&'static Pool>; 2] = [const { OnceLock::new() }; 2];
-    POOLS[usize::from(records)]
-        .get_or_init(|| {
-            let threads = std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if records { 6usize } else { 4 });
-            Pool::new(if records { "victory-records" } else { "victory-views" }, threads.clamp(1, 16))
-        })
-        .each(count, f);
+    POOLS[usize::from(records)].get_or_init(|| {
+        let threads = std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if records { 6usize } else { 4 });
+        Pool::new(if records { "victory-records" } else { "victory-views" }, threads.clamp(1, 16))
+    })
+}
+
+/// Runs pieces of what the heap pass's threads look at now (`each_view` of
+/// the buffer views, `crate::draw`'s `heap_buffer_pass`) on this thread too,
+/// until none is left to begin: for a thread that would only wait for the
+/// pass (`crate::host::aside::close_helps`). How many it ran.
+pub(crate) fn lend_to_views() -> u64 {
+    view_pool(false).lend()
 }
 
 /// A piece to land: the copy's number, the title address, its bytes.

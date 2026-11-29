@@ -51,11 +51,28 @@ impl Coming {
     pub(crate) fn wait(&self) -> Vec<Refresh> {
         let began = std::time::Instant::now();
         let _waiting = crate::timeline::span("a list's close waits for the heap's views");
+        let helps = close_helps();
         let mut found = self.0.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(found) = found.take() {
                 WAITED.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
                 return found;
+            }
+            if helps {
+                // The pass's slots looked at here too, while there are any
+                // to begin; then a while asleep, as they may come yet (the
+                // pass begins with what it does alone, and ends so).
+                drop(found);
+                let ran = crate::land::lend_to_views();
+                if ran > 0 {
+                    HELPED[0].fetch_add(ran, Ordering::Relaxed);
+                }
+                found = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                if found.is_some() || ran > 0 {
+                    continue;
+                }
+                found = self.1.wait_timeout(found, HELP_EVERY).unwrap_or_else(|e| e.into_inner()).0;
+                continue;
             }
             found = self.1.wait(found).unwrap_or_else(|e| e.into_inner());
         }
@@ -70,6 +87,44 @@ impl Coming {
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_PASS_ASIDE").is_none_or(|v| v != "0"))
+}
+
+/// Whether a list's close that waits for the pass looks at the pass's slots
+/// itself meanwhile, as one of the threads the pass spreads them over
+/// (`crate::land::lend_to_views`; `VICTORY_CLOSE_HELPS=1`; off: it only
+/// waits, as before; A/B-able).
+///
+/// The lists' closes waited 7.5 ms a frame for the pass at the boat (run
+/// n17), in the longer frames on the frame's chain, while the pass's own
+/// threads, four, stood in line for a processor behind the title's (the pass
+/// took 18 to 20 ms for some 10 ms of work, timeline n6). The thread that
+/// waits has a processor: what it looks at is what a thread of the pass's
+/// would have, the same pieces, each once.
+pub(crate) fn close_helps() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_CLOSE_HELPS") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CLOSE_HELPS").is_some_and(|v| v == "1"))
+}
+
+/// With [`close_helps`]: how long a close that found nothing to look at
+/// sleeps before it looks again (unless the pass ends first).
+const HELP_EVERY: std::time::Duration = std::time::Duration::from_micros(500);
+
+/// Since the last frame line: pieces of the pass looked at by closes
+/// ([`close_helps`]).
+static HELPED: [std::sync::atomic::AtomicU64; 1] = [const { std::sync::atomic::AtomicU64::new(0) }; 1];
+
+/// For the heap pass's frame line.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn helped_text(frames: f64) -> String {
+    format!(
+        "closes looking at the pass's slots themselves (VICTORY_CLOSE_HELPS {}): {:.1} pieces of 256 slots",
+        if close_helps() { "on" } else { "off" },
+        HELPED[0].swap(0, Ordering::Relaxed) as f64 / frames
+    )
 }
 
 type Job = Box<dyn FnOnce() + Send>;
