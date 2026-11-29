@@ -559,8 +559,8 @@ pub(crate) static LISTS_STOOD: [std::sync::atomic::AtomicU64; 4] = [const { std:
 /// millisecond, as before).
 /// Whether the line's thread, asleep at what it stands at and woken by a
 /// call of ours that did not move it, looks awake again for a millisecond
-/// before it sleeps (`VICTORY_STAND_RESPIN=0`: it sleeps at once, as before;
-/// A/B-able).
+/// before it sleeps (`VICTORY_STAND_RESPIN=1`; off by default: it made the
+/// frame longer; A/B-able).
 ///
 /// After [`stand_spin`] it sleeps a millisecond at a time. What wakes it
 /// then is mostly a flight that landed, and what it stands at a value the
@@ -572,17 +572,27 @@ pub(crate) static LISTS_STOOD: [std::sync::atomic::AtomicU64; 4] = [const { std:
 /// waits 1.9 and 1.7 ms a frame with it against 2.3 and 2.7 without, at
 /// lists being translated 0.13 against 0.45 and 0.28, and 0.31 looks of a
 /// millisecond ran out a frame against 1.05 and 1.19. The frame's length
-/// did not tell in that run: +0.15 +-0.52 ms.
+/// did not tell in that run: +0.15 +-0.52 ms. The next run did (ab_g15):
+/// +0.53 +-0.22 ms at the median, +0.75 +-0.30 at the mean, with the thread
+/// standing no less (value waits 1.86 and 1.49 ms a frame against 1.68 and
+/// 1.55). Looking awake costs the title's threads a processor when they
+/// are what the frame waits for.
 fn stand_respin() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_STAND_RESPIN") {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_STAND_RESPIN").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STAND_RESPIN").is_some_and(|v| v == "1"))
 }
 
 fn stand_spin() -> Duration {
+    // (Changing while the title runs, `crate::ab`: half a millisecond of
+    // looking awake, to see what the three cost the title's threads.)
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_STAND_SPIN_SHORT") == Some(true) {
+        return Duration::from_micros(500);
+    }
     static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     Duration::from_micros(*US.get_or_init(|| number("VICTORY_STAND_SPIN_US").map_or(3000, |n| n as u64)))
 }
