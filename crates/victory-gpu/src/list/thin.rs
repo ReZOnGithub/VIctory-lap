@@ -264,6 +264,38 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// The thread that prepares submissions stands at it ([`Recording::hurry`]).
+    hurried: AtomicBool,
+}
+
+/// Whether a recording was ever hurried (then the threads look through
+/// what is ready for a hurried one first).
+static EVER_HURRIED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// Whether this translating thread runs above normal for a hurried
+    /// recording.
+    static RAISED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether what the thread that prepares submissions stands at is
+/// translated first and above normal priority while it is
+/// (`VICTORY_HURRY=0`: in turn, as before; A/B-able).
+///
+/// That thread's stands end mostly with a list of ours closed (timeline n6:
+/// 1.5 of 2.25 ms a frame on a quiet PC, 7.9 of 9.4 on a busy one): the
+/// threads that translate run at normal priority, in line for a processor
+/// with the title's threads, while the thread the frame waits for waits for
+/// one of them. All of them above normal made the frame 1.4 ms longer (they
+/// take the title's processors all the time); this is the one waited for,
+/// while it is.
+pub(crate) fn hurry_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_HURRY") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HURRY").is_none_or(|v| v != "0"))
 }
 
 struct Inner {
@@ -310,7 +342,20 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            hurried: AtomicBool::new(false),
         }
+    }
+
+    /// The thread that prepares submissions stands at this recording:
+    /// what is ready of it is translated before other recordings', and the
+    /// threads that translate it run above normal until they leave it
+    /// ([`hurry_on`]).
+    pub(crate) fn hurry(&self) {
+        if self.done() || self.hurried.load(Relaxed) {
+            return;
+        }
+        self.hurried.store(true, Release);
+        EVER_HURRIED.store(true, Release);
     }
 
     pub(crate) fn done(&self) -> bool {
@@ -345,6 +390,13 @@ impl Recording {
     /// Translates what there is of part `part`.
     fn run(&self, part: usize) {
         loop {
+            // (Hurried, also while it is at it: above normal from here to
+            // the end of what this thread does of it.)
+            if self.hurried.load(Relaxed) && !RAISED.get() {
+                RAISED.set(true);
+                // SAFETY: the calling thread's own priority.
+                unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), 1) };
+            }
             // The next words; or, with none left and none to come, the
             // part's end.
             let (chunk, back, state) = {
@@ -488,7 +540,9 @@ fn start() {
                 let (recording, part) = {
                     let mut ready = held(&READY);
                     loop {
-                        match ready.pop_front() {
+                        // (A hurried one first, if there ever was one.)
+                        let hurried = if EVER_HURRIED.load(Relaxed) { ready.iter().position(|(r, _)| r.hurried.load(Relaxed)) } else { None };
+                        match hurried.and_then(|i| ready.remove(i)).or_else(|| ready.pop_front()) {
                             Some(r) => break r,
                             None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
                         }
@@ -496,6 +550,10 @@ fn start() {
                 };
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run(part))).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
+                }
+                if RAISED.replace(false) {
+                    // SAFETY: the calling thread's own priority.
+                    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), 0) };
                 }
             }
         };

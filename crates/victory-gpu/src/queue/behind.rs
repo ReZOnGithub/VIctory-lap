@@ -68,6 +68,9 @@ pub(super) trait Work: Send {
     fn idle_class(&self) -> usize {
         0
     }
+    /// The line's thread stands with this in the line: what it waits for of
+    /// it is to come first.
+    fn hurry(&self) {}
     /// Whether it is a present: everything before it goes first, met or not.
     fn shows(&self) -> bool;
     /// Whether it is a submission.
@@ -284,6 +287,9 @@ impl<W: Work> Lane<W> {
     fn serve(&self) -> ! {
         // Since when it stands at something with entries in the line.
         let mut standing: Option<Instant> = None;
+        // The count of askings at which what is in the line was last
+        // hurried (`crate::list::thin::hurry_on`).
+        let mut hurried_at = u64::MAX;
         loop {
             // Whether a sleep at what it stands at was ended by a call of
             // ours ([`stand_respin`]).
@@ -297,6 +303,13 @@ impl<W: Work> Lane<W> {
                         IDLE[0].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
                     } else {
                         let began = Instant::now();
+                        // What it stands at is a list not translated yet, or
+                        // a value that one of them writes: those in the line
+                        // go first (once for what the line holds now).
+                        if hurried_at != state.asked && crate::list::thin::hurry_on() {
+                            hurried_at = state.asked;
+                            state.items.iter().for_each(|e| e.what.hurry());
+                        }
                         let kind = state.items.front().map_or(0, |e| e.what.idle_kind());
                         let class = if kind == 3 { state.items.front().map_or(0, |e| e.what.idle_class()) } else { 0 };
                         let stood = |us: u64| {
@@ -764,6 +777,12 @@ impl Work for Job {
                 crate::host::warm(order.iter().filter_map(|&i| lists.get(i)).map(crate::list::Detached::host));
             }
             _ => {}
+        }
+    }
+
+    fn hurry(&self) {
+        if let Job::Lists(_, recordings) = self {
+            recordings.iter().for_each(|r| r.hurry());
         }
     }
 

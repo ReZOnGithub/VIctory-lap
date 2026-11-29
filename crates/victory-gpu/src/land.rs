@@ -252,6 +252,17 @@ impl Pool {
                 } else {
                     crate::cores::keep_many_on_fast_cores(name);
                 }
+                // The threads that make the heap's buffer views and copy the
+                // heaps' records run above normal, as what waits for them
+                // does (`VICTORY_HURRY=0`: not; A/B-able, with `crate::list::thin::hurry_on`). A list's
+                // close waits for the views, and the thread that prepares
+                // submissions for that list: once a frame it stood 2.4 to
+                // 3.7 ms so at the title's boat mission, the pass taking 18
+                // to 20 ms for some 10 ms of work with its helpers in line
+                // for a processor behind everything else (timeline n6).
+                if matches!(name, "victory-views" | "victory-records") {
+                    crate::cores::boost_by("VICTORY_HURRY");
+                }
                 pool.help()
             });
         }
