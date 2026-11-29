@@ -715,6 +715,27 @@ impl<T> Default for HeapRanges<T> {
     }
 }
 
+/// Whether the heap buffer pass lets go of what slots showed before on the
+/// thread that drops lists' state, and asks its table of copies only where
+/// the copy changes from one slot to the next (`VICTORY_HEAP_PASS_LEAN=0`:
+/// as before; A/B-able).
+///
+/// A list's close waits for the pass, and once a frame the thread that
+/// prepares submissions for that list (timeline n6: the pass 18 to 24 ms,
+/// the close up to 15 ms of it). Of the pass's 17 ms of thread time 11 were
+/// its own, one thread's (profile n8): the references to copies it replaced
+/// slot by slot, counted down against every thread that uses those copies,
+/// and a table asked once for each of some 100,000 views to sum their spans
+/// per copy.
+fn heap_pass_lean() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_HEAP_PASS_LEAN") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_PASS_LEAN").is_none_or(|v| v != "0"))
+}
+
 /// Whether the heap buffer pass runs once a frame for each view heap a list
 /// binds, not once for all of them, and a list holds each heap's table of
 /// strides by its own key (`VICTORY_SWEEP_PER_HEAP=1`, from codec-d/cool_fox
@@ -742,9 +763,14 @@ impl Default for BufferSweep {
 
 impl<T> HeapRanges<T> {
     fn set(&mut self, slot: u32, range: Option<(T, u64, u64)>) {
+        drop(self.replace(slot, range));
+    }
+
+    /// [`HeapRanges::set`], giving back what the slot had.
+    fn replace(&mut self, slot: u32, range: Option<(T, u64, u64)>) -> Option<(T, u64, u64)> {
         let slot = slot as usize;
         if range.is_none() && slot >= self.0.len() {
-            return;
+            return None;
         }
         if slot >= self.0.len() {
             self.0.resize_with(slot + 1, || None);
@@ -759,7 +785,7 @@ impl<T> HeapRanges<T> {
         } else {
             self.1[slot / 64] &= !bit
         }
-        self.0[slot] = range;
+        std::mem::replace(&mut self.0[slot], range)
     }
 
     fn clear(&mut self) {
@@ -770,6 +796,11 @@ impl<T> HeapRanges<T> {
     /// Forgets the slots of one of `parts` parts
     /// (`HostHeap::buffer_slots_of`).
     fn forget_part(&mut self, part: u32, parts: u32) {
+        self.forget_part_into(part, parts, &mut Vec::new());
+    }
+
+    /// [`HeapRanges::forget_part`], what the slots had put into `old`.
+    fn forget_part_into(&mut self, part: u32, parts: u32, old: &mut Vec<(T, u64, u64)>) {
         if parts > 0 && 64 % parts == 0 && part < parts {
             // The part's slots are the same bits of every word.
             let mask = (0..64 / parts).fold(0u64, |m, k| m | 1u64 << (part + k * parts));
@@ -779,12 +810,12 @@ impl<T> HeapRanges<T> {
                 while m != 0 {
                     let b = m.trailing_zeros() as usize;
                     m &= m - 1;
-                    self.0[w * 64 + b] = None;
+                    old.extend(self.0[w * 64 + b].take());
                 }
             }
         } else {
             for (i, r) in self.0.iter_mut().enumerate().skip(part as usize).step_by(parts as usize) {
-                *r = None;
+                old.extend(r.take());
                 self.1[i / 64] &= !(1u64 << (i % 64));
             }
         }
@@ -1028,6 +1059,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
     let BufferSweep { passes, ranges, unwatched } = &mut *kept;
     let changed = host.buffer_changes();
+    // (`heap_pass_lean`: what the slots showed before is let go of beside.)
+    let lean = heap_pass_lean();
+    let mut old: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Vec::new();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
     let slots = if all {
         ranges.clear();
@@ -1035,7 +1069,11 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
         let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
-        ranges.forget_part(part, parts);
+        if lean {
+            ranges.forget_part_into(part, parts, &mut old);
+        } else {
+            ranges.forget_part(part, parts);
+        }
         let mut slots = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
         slots.extend(changed);
         slots
@@ -1105,7 +1143,14 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             }
             range
         });
-        ranges.set(index, range);
+        if lean {
+            old.extend(ranges.replace(index, range));
+        } else {
+            ranges.set(index, range);
+        }
+    }
+    if !old.is_empty() {
+        crate::host::drop_later_any(Box::new(old));
     }
     if crate::picked::on() {
         crate::picked::shown(unordered, all);
@@ -1113,16 +1158,40 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
     // Per host copy, the span its picked views cover.
-    let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
     let mut views = 0u32;
-    for (shadow, from, to) in ranges.ranges() {
-        views += 1;
-        let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
-        span.1 = span.1.min(*from);
-        span.2 = span.2.max(*to);
-    }
-    let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
+    let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = if lean {
+        // (Slots next to each other mostly show the same copy: the table
+        // of copies is asked only where the copy changes.)
+        let mut at: crate::host::ByCopy<usize> = Default::default();
+        let mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Vec::new();
+        let (mut last, mut last_key) = (usize::MAX, 0usize);
+        for (shadow, from, to) in ranges.ranges() {
+            views += 1;
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            if key != last_key || last == usize::MAX {
+                last = *at.entry(key).or_insert_with(|| {
+                    spans.push((shadow.clone(), *from, *to));
+                    spans.len() - 1
+                });
+                last_key = key;
+            }
+            let span = &mut spans[last];
+            span.1 = span.1.min(*from);
+            span.2 = span.2.max(*to);
+        }
+        spans
+    } else {
+        let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Default::default();
+        for (shadow, from, to) in ranges.ranges() {
+            views += 1;
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
+            span.1 = span.1.min(*from);
+            span.2 = span.2.max(*to);
+        }
+        spans.into_values().collect()
+    };
+    let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
     // one by one cost 14 GB a frame in run 11, before they were
@@ -1136,7 +1205,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     });
     let mut found = Vec::with_capacity(spans.len());
     let mut next_unwatched = std::collections::HashMap::new();
-    for (shadow, from, to) in spans.values() {
+    for (shadow, from, to) in spans.iter() {
         if every > 1 && shadow.unwatched() {
             let id = shadow.id();
             if let Some(&(last, low, high)) = unwatched.get(&id)
