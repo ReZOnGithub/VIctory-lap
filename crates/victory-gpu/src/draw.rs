@@ -878,11 +878,190 @@ pub(crate) struct BufferSweep {
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
+    /// Each copy's span over the slots that show it, kept with `ranges`
+    /// (`VICTORY_HEAP_SPANS_KEPT`).
+    book: SpanBook,
 }
 
 impl Default for BufferSweep {
     fn default() -> Self {
-        Self { passes: 0, ranges: HeapRanges::default(), unwatched: Default::default() }
+        Self { passes: 0, ranges: HeapRanges::default(), unwatched: Default::default(), book: SpanBook::default() }
+    }
+}
+
+/// Whether the heap buffer pass keeps each host copy's span over the slots
+/// that show it up to date slot by slot, as slots change, instead of going
+/// over every slot's range to sum them at every pass
+/// (`VICTORY_HEAP_SPANS_KEPT=1`; `check`: both, the pass's refreshes from
+/// the sum as before, and the copies whose span differs counted on the
+/// heap pass's frame line; off: the sum alone, as before; A/B-able; with
+/// `VICTORY_HEAP_SPREAD` only, the default).
+///
+/// A list's close waits for the pass (7.5 ms a frame at the boat, run n17),
+/// and in the longer frames that wait is on the frame's chain. Of the pass,
+/// the look at the slots is spread over threads; what follows is one
+/// thread's, and it was most of the pass's own time: in profile p16, of the
+/// 10.9 ms a frame of `heap_buffer_pass` on its thread, 7.2 went over the
+/// ranges of all of some 100,000 slots to sum each copy's span, and 1.9 put
+/// the slots looked at back among them. A pass looks at the slots written
+/// since the last one and a sixteenth of the others, and most of those show
+/// what they showed: kept so, a span changes only with a slot that changed.
+/// The spans come out in the order the sum gives them (by the first slot
+/// that shows each copy).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpansKept {
+    Off,
+    On,
+    Check,
+}
+
+fn spans_kept() -> SpansKept {
+    static MODE: std::sync::OnceLock<SpansKept> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_HEAP_SPANS_KEPT").as_deref().map(str::trim) {
+        Ok("1") => SpansKept::On,
+        Ok("check") => SpansKept::Check,
+        _ => SpansKept::Off,
+    });
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_HEAP_SPANS_KEPT") {
+        return match (on, mode) {
+            (false, _) => SpansKept::Off,
+            (true, SpansKept::Check) => SpansKept::Check,
+            (true, _) => SpansKept::On,
+        };
+    }
+    mode
+}
+
+/// [`spans_kept`] since the last frame line: passes that took their spans
+/// from the book, copies whose span changed in them, books made anew from
+/// all the slots, and (`check`) passes whose spans differed from the sum.
+static SPANS_KEPT_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// For the heap pass's frame line: what [`spans_kept`] did.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn spans_kept_text(frames: f64) -> String {
+    let [passes, changed, rebuilt, differed] = SPANS_KEPT_COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let mode = match spans_kept() {
+        SpansKept::Off => "off",
+        SpansKept::On => "on",
+        SpansKept::Check => "check",
+    };
+    format!(
+        "copies' spans kept slot by slot (VICTORY_HEAP_SPANS_KEPT {mode}): {:.1} passes, {:.0} copies' spans changed, {rebuilt} made anew from all slots, check disagreements {differed}",
+        passes as f64 / frames,
+        changed as f64 / frames,
+    )
+}
+
+/// One copy's part of a [`SpanBook`]: the copy, the slots that show it, and
+/// the starts and ends of their ranges, each with how many slots have it.
+struct CopySpans<T> {
+    shadow: std::sync::Arc<T>,
+    slots: std::collections::BTreeSet<u32>,
+    froms: std::collections::BTreeMap<u64, u32>,
+    tos: std::collections::BTreeMap<u64, u32>,
+}
+
+/// Per host copy, by its address, what the slots of [`HeapRanges`] that show
+/// it make of its span ([`spans_kept`]), and the ranges counted. It holds a
+/// copy only while a slot shows it.
+struct SpanBook<T = crate::shadow::Shadow> {
+    copies: crate::host::ByCopy<CopySpans<T>>,
+    views: u32,
+    /// The book is what `ranges` holds (a pass without it leaves it behind).
+    good: bool,
+}
+
+impl<T> Default for SpanBook<T> {
+    fn default() -> Self {
+        Self { copies: Default::default(), views: 0, good: false }
+    }
+}
+
+/// What a slot of [`HeapRanges`] shows: a copy, from, to.
+type SlotRange<T = crate::shadow::Shadow> = (std::sync::Arc<T>, u64, u64);
+
+impl<T> SpanBook<T> {
+    fn clear(&mut self) {
+        self.copies.clear();
+        self.views = 0;
+    }
+
+    /// Made anew from all of `ranges`.
+    fn rebuild(&mut self, ranges: &HeapRanges<std::sync::Arc<T>>) {
+        self.clear();
+        for (slot, range) in ranges.ranges_by_slot() {
+            self.add(slot, range);
+        }
+        self.good = true;
+    }
+
+    fn add(&mut self, slot: u32, (shadow, from, to): &SlotRange<T>) {
+        let copy = self.copies.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| CopySpans {
+            shadow: shadow.clone(),
+            slots: Default::default(),
+            froms: Default::default(),
+            tos: Default::default(),
+        });
+        copy.slots.insert(slot);
+        *copy.froms.entry(*from).or_insert(0) += 1;
+        *copy.tos.entry(*to).or_insert(0) += 1;
+        self.views += 1;
+    }
+
+    fn remove(&mut self, slot: u32, (shadow, from, to): &SlotRange<T>) {
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        let Some(copy) = self.copies.get_mut(&key) else {
+            return;
+        };
+        let less = |counts: &mut std::collections::BTreeMap<u64, u32>, at: u64| {
+            if let Some(n) = counts.get_mut(&at) {
+                *n -= 1;
+                if *n == 0 {
+                    counts.remove(&at);
+                }
+            }
+        };
+        copy.slots.remove(&slot);
+        less(&mut copy.froms, *from);
+        less(&mut copy.tos, *to);
+        self.views = self.views.saturating_sub(1);
+        if copy.slots.is_empty() {
+            self.copies.remove(&key);
+        }
+    }
+
+    /// Slot `slot` showed `before` and shows `after` now. Whether that
+    /// changed a copy's part.
+    fn change(&mut self, slot: u32, before: Option<&SlotRange<T>>, after: Option<&SlotRange<T>>) -> bool {
+        let same = match (before, after) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1 && a.2 == b.2,
+            _ => false,
+        };
+        if same {
+            return false;
+        }
+        if let Some(before) = before {
+            self.remove(slot, before);
+        }
+        if let Some(after) = after {
+            self.add(slot, after);
+        }
+        true
+    }
+
+    /// Per copy, the span its slots cover, in the order of the first slot
+    /// that shows each (as the sum over the slots gives them).
+    fn spans(&self) -> Vec<SlotRange<T>> {
+        let mut spans: Vec<(u32, &CopySpans<T>)> =
+            self.copies.values().filter_map(|c| Some((*c.slots.first()?, c))).collect();
+        spans.sort_unstable_by_key(|s| s.0);
+        spans
+            .into_iter()
+            .filter_map(|(_, c)| Some((c.shadow.clone(), *c.froms.first_key_value()?.0, *c.tos.last_key_value()?.0)))
+            .collect()
     }
 }
 
@@ -944,6 +1123,58 @@ impl<T> HeapRanges<T> {
                 self.1[i / 64] &= !(1u64 << (i % 64));
             }
         }
+    }
+
+    /// What slot `slot` shows.
+    fn get(&self, slot: u32) -> Option<&(T, u64, u64)> {
+        self.0.get(slot as usize)?.as_ref()
+    }
+
+    /// [`HeapRanges::forget_part_into`], with the slot of each (in slot
+    /// order).
+    fn forget_part_slots(&mut self, part: u32, parts: u32, old: &mut Vec<(u32, (T, u64, u64))>) {
+        if parts > 0 && 64 % parts == 0 && part < parts {
+            // The part's slots are the same bits of every word.
+            let mask = (0..64 / parts).fold(0u64, |m, k| m | 1u64 << (part + k * parts));
+            for (w, word) in self.1.iter_mut().enumerate() {
+                let mut m = *word & mask;
+                *word &= !mask;
+                while m != 0 {
+                    let b = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    if let Some(r) = self.0[w * 64 + b].take() {
+                        old.push(((w * 64 + b) as u32, r));
+                    }
+                }
+            }
+        } else {
+            for (i, r) in self.0.iter_mut().enumerate().skip(part as usize).step_by(parts.max(1) as usize) {
+                if let Some(r) = r.take() {
+                    old.push((i as u32, r));
+                }
+                if let Some(word) = self.1.get_mut(i / 64) {
+                    *word &= !(1u64 << (i % 64));
+                }
+            }
+        }
+    }
+
+    /// [`HeapRanges::ranges`] with their slots.
+    fn ranges_by_slot(&self) -> impl Iterator<Item = (u32, &(T, u64, u64))> {
+        self.1
+            .iter()
+            .enumerate()
+            .flat_map(|(w, &word)| {
+                let mut m = word;
+                std::iter::from_fn(move || {
+                    (m != 0).then(|| {
+                        let b = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        w * 64 + b
+                    })
+                })
+            })
+            .filter_map(move |i| Some((i as u32, self.0[i].as_ref()?)))
     }
 
     /// The ranges, in slot order: only the slots that have one are looked at.
@@ -1182,19 +1413,36 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
-    let BufferSweep { passes, ranges, unwatched } = &mut *kept;
+    let BufferSweep { passes, ranges, unwatched, book } = &mut *kept;
     let changed = host.buffer_changes();
     // (`heap_pass_lean`: what the slots showed before is let go of beside.)
     let lean = heap_pass_lean();
     let mut old: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = Vec::new();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
+    // Each copy's span kept slot by slot (`spans_kept`): from the book as it
+    // is if it is what `ranges` holds, else from one made anew after the
+    // slots are looked at.
+    let keep = spans_kept();
+    let booked = keep != SpansKept::Off && heap_spread();
+    if !booked {
+        // (Off, it holds no copies: what it held goes.)
+        if book.views > 0 || !book.copies.is_empty() {
+            book.clear();
+        }
+        book.good = false;
+    }
+    let follow = booked && book.good && !all;
+    // (With the book: the slots this pass forgets, with what they showed.)
+    let mut forgotten: Vec<(u32, (std::sync::Arc<crate::shadow::Shadow>, u64, u64))> = Vec::new();
     let slots = if all {
         ranges.clear();
         host.buffer_slots()
     } else if heap_spread() {
         // The written ones, and this pass's part of the others.
         let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
-        if lean {
+        if follow {
+            ranges.forget_part_slots(part, parts, &mut forgotten);
+        } else if lean {
             ranges.forget_part_into(part, parts, &mut old);
         } else {
             ranges.forget_part(part, parts);
@@ -1261,6 +1509,10 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         }
         let _ = found[n].set(looked);
     });
+    // (With the book, of the slots forgotten: whether each was looked at
+    // again.)
+    let mut again = vec![false; forgotten.len()];
+    let mut copies_changed = 0u64;
     for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
         let range = shows.map(|(range, written)| {
             if written {
@@ -1268,11 +1520,32 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             }
             range
         });
+        if follow {
+            // What the slot showed before this pass: forgotten by it, or
+            // in `ranges` still.
+            let before = match forgotten.binary_search_by_key(&index, |f| f.0) {
+                Ok(i) if !again[i] => {
+                    again[i] = true;
+                    Some(&forgotten[i].1)
+                }
+                _ => ranges.get(index),
+            };
+            copies_changed += u64::from(book.change(index, before, range.as_ref()));
+        }
         if lean {
             old.extend(ranges.replace(index, range));
         } else {
             ranges.set(index, range);
         }
+    }
+    if follow {
+        // Forgotten and not looked at again: they show nothing now.
+        for ((slot, range), looked) in forgotten.iter().zip(&again) {
+            if !looked {
+                copies_changed += u64::from(book.change(*slot, Some(range), None));
+            }
+        }
+        old.extend(forgotten.into_iter().map(|(_, range)| range));
     }
     if !old.is_empty() {
         crate::host::drop_later_any(Box::new(old));
@@ -1284,7 +1557,19 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let looked = std::time::Instant::now();
     // Per host copy, the span its picked views cover.
     let mut views = 0u32;
-    let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = if lean {
+    if booked && !follow {
+        book.rebuild(ranges);
+        SPANS_KEPT_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+    }
+    let from_book = (booked && keep == SpansKept::On).then(|| {
+        SPANS_KEPT_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        SPANS_KEPT_COUNTS[1].fetch_add(copies_changed, Ordering::Relaxed);
+        views = book.views;
+        book.spans()
+    });
+    let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = if let Some(spans) = from_book {
+        spans
+    } else if lean {
         // (Slots next to each other mostly show the same copy: the table
         // of copies is asked only where the copy changes.)
         let mut at: crate::host::ByCopy<usize> = Default::default();
@@ -1316,6 +1601,24 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         }
         spans.into_values().collect()
     };
+    // `check`: the book against the sum, copy for copy.
+    if booked && keep == SpansKept::Check {
+        SPANS_KEPT_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        SPANS_KEPT_COUNTS[1].fetch_add(copies_changed, Ordering::Relaxed);
+        let keyed = |s: &[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]| {
+            let mut k: Vec<(usize, u64, u64)> = s.iter().map(|(c, f, t)| (std::sync::Arc::as_ptr(c) as usize, *f, *t)).collect();
+            k.sort_unstable();
+            k
+        };
+        if keyed(&book.spans()) != keyed(&spans) || book.views != views {
+            let n = SPANS_KEPT_COUNTS[3].fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::warn!(n, kept = book.copies.len(), summed = spans.len(), "the heap pass's spans kept slot by slot differ from their sum (VICTORY_HEAP_SPANS_KEPT=check)");
+            }
+            // (Made anew from the slots: the next pass follows that.)
+            book.rebuild(ranges);
+        }
+    }
     let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
@@ -6140,6 +6443,96 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+    }
+}
+
+#[cfg(test)]
+mod span_book_tests {
+    use super::{HeapRanges, SpanBook};
+    use std::sync::Arc;
+
+    /// The spans the heap pass sums over its slots (`heap_pass_lean`'s way):
+    /// per copy, in the order of the first slot that shows it.
+    fn summed(ranges: &HeapRanges<Arc<u64>>) -> Vec<(usize, u64, u64)> {
+        let mut spans: Vec<(usize, u64, u64)> = Vec::new();
+        for (copy, from, to) in ranges.ranges() {
+            let key = Arc::as_ptr(copy) as usize;
+            match spans.iter_mut().find(|s| s.0 == key) {
+                Some(s) => (s.1, s.2) = (s.1.min(*from), s.2.max(*to)),
+                None => spans.push((key, *from, *to)),
+            }
+        }
+        spans
+    }
+
+    /// Slots changed at random, a sixteenth forgotten and looked at again,
+    /// as passes do: the book kept change by change gives the sum's spans,
+    /// in its order, and holds no copy no slot shows.
+    #[test]
+    fn spans_kept_slot_by_slot_are_their_sum() {
+        let mut seed = 0x2545_f491_u64;
+        let mut next = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let copies: Vec<Arc<u64>> = (0..12).map(Arc::new).collect();
+        let (mut ranges, mut book) = (HeapRanges::<Arc<u64>>::default(), SpanBook::<u64>::default());
+        for pass in 0..400u32 {
+            let mut forgotten = Vec::new();
+            ranges.forget_part_slots(pass % 16, 16, &mut forgotten);
+            let mut again = vec![false; forgotten.len()];
+            let mut looked: Vec<u32> = (0..2048u32).filter(|s| s % 16 == pass % 16).collect();
+            looked.extend((0..1 + next(40)).map(|_| next(2048) as u32));
+            for slot in looked {
+                // Mostly what it showed, now and then another range or none.
+                let was = match forgotten.binary_search_by_key(&slot, |f: &(u32, _)| f.0) {
+                    Ok(i) if !again[i] => Some(forgotten[i].1.clone()),
+                    _ => ranges.get(slot).cloned(),
+                };
+                let now = match next(10) {
+                    0 => None,
+                    1 | 2 => {
+                        let from = next(1000);
+                        Some((copies[next(12) as usize].clone(), from, from + 1 + next(300)))
+                    }
+                    _ => was.clone().or_else(|| {
+                        let from = next(1000);
+                        Some((copies[next(12) as usize].clone(), from, from + 1 + next(300)))
+                    }),
+                };
+                let before = match forgotten.binary_search_by_key(&slot, |f| f.0) {
+                    Ok(i) if !again[i] => {
+                        again[i] = true;
+                        Some(&forgotten[i].1)
+                    }
+                    _ => ranges.get(slot),
+                };
+                book.change(slot, before, now.as_ref());
+                ranges.set(slot, now);
+            }
+            for ((slot, range), looked) in forgotten.iter().zip(&again) {
+                if !looked {
+                    book.change(*slot, Some(range), None);
+                }
+            }
+            let kept: Vec<(usize, u64, u64)> = book.spans().iter().map(|(c, f, t)| (Arc::as_ptr(c) as usize, *f, *t)).collect();
+            assert_eq!(kept, summed(&ranges), "pass {pass}");
+            assert_eq!(book.views as usize, ranges.ranges().count());
+        }
+        // Rebuilt from the slots: the same.
+        let mut fresh = SpanBook::<u64>::default();
+        fresh.rebuild(&ranges);
+        let of = |b: &SpanBook<u64>| -> Vec<(usize, u64, u64)> { b.spans().iter().map(|(c, f, t)| (Arc::as_ptr(c) as usize, *f, *t)).collect() };
+        assert_eq!(of(&fresh), of(&book));
+        drop(fresh);
+        // Nothing shown: nothing held.
+        for slot in 0..2048 {
+            let before = ranges.get(slot).cloned();
+            book.change(slot, before.as_ref(), None);
+            ranges.set(slot, None);
+        }
+        assert!(book.copies.is_empty() && book.views == 0);
+        assert!(copies.iter().all(|c| Arc::strong_count(c) == 1));
     }
 }
 
