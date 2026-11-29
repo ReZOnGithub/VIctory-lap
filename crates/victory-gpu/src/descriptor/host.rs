@@ -3240,7 +3240,9 @@ impl HostHeap {
                 let at = views.take(kept_on)?;
                 // (Taken before the view is made: what changes in between
                 // makes another basis when it is next looked at.)
+                let stamp = (kept_on && basis_kept() != BasisKept::Off).then(crate::shadow::copies_stamp);
                 let basis = if kept_on { basis_of(&view) } else { Basis::Recording };
+                let stamp = stamp.filter(|s| basis_stamp(&view, basis, *s));
                 let twin = twinned(&view);
                 let Some(kept) = make_twinned(&view, views.slot(at), Some(views.slot(at + 1))) else {
                     if kept_on {
@@ -3259,7 +3261,7 @@ impl HostHeap {
                 if kept_on {
                     views.by_frame[(used % 6) as usize].push(words);
                 }
-                views.made.insert(words, ListView { view, at, twin, kept, listed, recording, basis, used });
+                views.made.insert(words, ListView { stamp, view, at, twin, kept, listed, recording, basis, used });
             }
             self.listed_tail(views, &views.made[&words], index, twins)
         })
@@ -6911,6 +6913,10 @@ pub(crate) struct Listed {
 }
 
 struct ListView {
+    /// With `VICTORY_BASIS_KEPT`: the counts of what `basis` rests on when it
+    /// was last found ([`crate::shadow::copies_stamp`]), if it is a buffer's
+    /// whose copy the buffers map gave ([`basis_stamp`]).
+    stamp: Option<[u64; 2]>,
     view: View,
     /// Its descriptor's slot in [`ListViews`]; its raw twin's is the next.
     at: u32,
@@ -6968,6 +6974,93 @@ static VIEWS_KEPT_COUNTS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn views_kept_counts() -> [u64; 7] {
     VIEWS_KEPT_COUNTS.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether a view kept from an earlier recording ([`ViewsKept`]) is found good
+/// again without its [`Basis`] looked up anew while nothing that basis rests
+/// on changed (`VICTORY_BASIS_KEPT=1`; `check`: looked up all the same, and
+/// the times the two differ counted on the views line; off: looked up every
+/// time, as before; A/B-able).
+///
+/// Every recording, the first time it meets a view kept from an earlier one,
+/// looked up the copies its basis names again: for a buffer view the copy of
+/// its buffer and the copy of its own bytes, in two tables of the threads'
+/// own (a slot each by a hash: views of thousands of buffers push each other
+/// out) and else under the maps' locks. Profile p16 (the boat): `basis_of`
+/// 9.7 ms a frame of the translating threads, 8.1 of them for buffer views,
+/// 3.0 of those in `crate::shadow::exact` and its lock.
+///
+/// Only a buffer view's basis is kept so, and only when the copy of its
+/// buffer came out of the buffers map ([`crate::shadow::answered_from_buffers`]):
+/// that answer stays the map's for as long as the map's count of changes is
+/// what it was, which is what the threads' own tables go by, and the copy of
+/// its own bytes stays while the count of their losses does (it is made at
+/// the first ask, kept until it is let go; [`crate::shadow::copies_stamp`]).
+/// Textures' bases (their levels, their first shown level) have no such
+/// count and are looked up as before.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BasisKept {
+    Off,
+    On,
+    Check,
+}
+
+fn basis_kept() -> BasisKept {
+    static MODE: std::sync::OnceLock<BasisKept> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_BASIS_KEPT").as_deref().map(str::trim) {
+        Ok("1") => BasisKept::On,
+        Ok("check") => BasisKept::Check,
+        _ => BasisKept::Off,
+    });
+    // (Asked for each view kept from an earlier recording: the switch's
+    // number is looked up once.)
+    #[cfg(feature = "diagnostics")]
+    {
+        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_BASIS_KEPT")) {
+            return match (crate::ab::on(bit), mode) {
+                (false, _) => BasisKept::Off,
+                (true, BasisKept::Check) => BasisKept::Check,
+                (true, _) => BasisKept::On,
+            };
+        }
+    }
+    mode
+}
+
+/// Whether `basis`, found for `view` with the counts `stamp` taken just
+/// before, may be kept by them ([`basis_kept`]): a buffer view of a title
+/// buffer object whose copy this thread was given out of the buffers map at
+/// that count.
+fn basis_stamp(view: &View, basis: Basis, stamp: [u64; 2]) -> bool {
+    let (View::Shader(resource, Some(_)), Basis::Buffer { found, .. }) = (view, basis) else {
+        return false;
+    };
+    let Some((data, len)) = crate::resource::buffer_bytes(*resource as crate::object::This) else {
+        return false;
+    };
+    crate::shadow::answered_from_buffers(data as u64, len, stamp[0], found)
+}
+
+/// [`basis_kept`] since the last frame line, of all threads: kept views found
+/// good with their basis as it was, those whose basis was looked up, and
+/// (`check`) those whose basis looked up was not the one kept.
+static BASIS_KEPT_COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// For the views line: what [`basis_kept`] did.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn basis_kept_text(f: f64) -> String {
+    let [kept, looked, differed] = BASIS_KEPT_COUNTS.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed));
+    let mode = match basis_kept() {
+        BasisKept::Off => "off",
+        BasisKept::On => "on",
+        BasisKept::Check => "check",
+    };
+    format!(
+        "bases of kept views (VICTORY_BASIS_KEPT {mode}): {:.0} as they were, {:.0} looked up, check disagreements {differed}",
+        kept as f64 / f,
+        looked as f64 / f
+    )
 }
 
 /// Whether a dynamic slot asked to keep what it holds already is left as it
@@ -7147,6 +7240,8 @@ struct ListViews {
     templates: std::collections::HashMap<TemplateKey, TemplateEntry, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// [`TEMPLATE_COUNTS`] of this thread not yet added there.
     template_counts: [u64; TEMPLATE_COUNTS_LEN],
+    /// [`BASIS_KEPT_COUNTS`] of this thread not yet added there.
+    basis_counts: [u64; 3],
 }
 
 impl ListViews {
@@ -7201,6 +7296,11 @@ impl ListViews {
     fn new_recording(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
         for (count, local) in VIEWS_KEPT_COUNTS.iter().zip(&mut self.counts) {
+            if *local > 0 {
+                count.fetch_add(std::mem::take(local), Relaxed);
+            }
+        }
+        for (count, local) in BASIS_KEPT_COUNTS.iter().zip(&mut self.basis_counts) {
             if *local > 0 {
                 count.fetch_add(std::mem::take(local), Relaxed);
             }
@@ -7285,6 +7385,7 @@ impl ListViews {
                 generation: 0,
                 templates: Default::default(),
                 template_counts: [0; TEMPLATE_COUNTS_LEN],
+                basis_counts: [0; 3],
             })
         }
     }
@@ -7330,8 +7431,34 @@ fn listed_again(views: &mut ListViews, recording: u64, words: [u32; 3], mode: Vi
         drop(views, 3);
         return false;
     }
-    let basis = basis_of(&made.view);
+    // With `VICTORY_BASIS_KEPT`: as it was found last, if nothing it rests on
+    // changed since (`check`: looked up all the same, and compared). The
+    // counts for the frame line: 0 kept, 1 looked up, 2 looked up and not
+    // the one kept.
+    let kept = basis_kept();
+    let now = (kept != BasisKept::Off).then(crate::shadow::copies_stamp);
+    let known = (made.stamp.is_some() && made.stamp == now).then_some(made.basis);
+    let (basis, counted, stamp) = match (kept, known) {
+        (BasisKept::On, Some(basis)) => (basis, 0, made.stamp),
+        _ => {
+            let basis = basis_of(&made.view);
+            let counted = if known.is_some_and(|k| k != basis) { 2 } else { 1 };
+            // (Of the counts taken before it was looked up, if they say
+            // what it rests on.)
+            let stamp = now.filter(|now| basis_stamp(&made.view, basis, *now));
+            (basis, counted, stamp)
+        }
+    };
+    let tally = |views: &mut ListViews| {
+        if kept != BasisKept::Off {
+            views.basis_counts[counted.min(1)] += 1;
+            if counted == 2 {
+                views.basis_counts[2] += 1;
+            }
+        }
+    };
     if basis == Basis::Recording || basis != made.basis {
+        tally(&mut *views);
         drop(views, 2);
         return false;
     }
@@ -7346,12 +7473,15 @@ fn listed_again(views: &mut ListViews, recording: u64, words: [u32; 3], mode: Vi
             && equal(views.bytes(scratch), views.bytes(at))
             && (!made.twin || equal(views.bytes(scratch + 1), views.bytes(at + 1)));
         if !same {
+            tally(&mut *views);
             drop(views, 6);
             return false;
         }
     }
+    tally(&mut *views);
     let frame = crate::frame::current();
     if let Some(made) = views.made.get_mut(&words) {
+        made.stamp = stamp;
         made.recording = recording;
         if made.used != frame {
             views.by_frame[(frame % 6) as usize].push(words);

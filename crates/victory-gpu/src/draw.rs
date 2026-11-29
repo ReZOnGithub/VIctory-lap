@@ -5978,7 +5978,7 @@ fn kept_line(f: f64) {
     let [held, not_held] = crate::descriptor::host::keep_fast_counts();
     let per = |n: u64| n as f64 / f;
     tracing::info!(
-        "views per frame (VICTORY_VIEWS_KEPT {}): {:.0} found in their recording, {:.0} kept from an earlier one, {:.0} made anew for another basis, {:.0} dropped (the record names no view or another), {:.0} made first; {} maps cleared full; check disagreements {differed}; dynamic slots holding what they keep already (VICTORY_KEEP_FAST): {:.0} of {:.0}",
+        "views per frame (VICTORY_VIEWS_KEPT {}): {:.0} found in their recording, {:.0} kept from an earlier one, {:.0} made anew for another basis, {:.0} dropped (the record names no view or another), {:.0} made first; {} maps cleared full; check disagreements {differed}; dynamic slots holding what they keep already (VICTORY_KEEP_FAST): {:.0} of {:.0}; {}",
         crate::descriptor::host::views_kept_mode(),
         per(same),
         per(kept),
@@ -5988,6 +5988,7 @@ fn kept_line(f: f64) {
         cleared,
         per(held),
         per(held + not_held),
+        crate::descriptor::host::basis_kept_text(f),
     );
 }
 

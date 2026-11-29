@@ -6481,6 +6481,31 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, false)
 }
 
+/// What a buffer view's [`Basis`](crate::descriptor) rests on, as counts
+/// that go up when it may have changed: [`BUFFERS`] (any change to the title
+/// buffers or their copies) and the copies of views' own bytes ([`EXACT`]
+/// and its shards losing any). For `VICTORY_BASIS_KEPT`
+/// (`crate::descriptor::host`).
+pub(crate) fn copies_stamp() -> [u64; 2] {
+    let mut exact = EXACT_CHANGED.load(Ordering::SeqCst);
+    if EXACT_SHARDS_USED.load(Ordering::Acquire) {
+        exact = EXACT_SHARD_CHANGED.iter().fold(exact, |sum, c| sum.wrapping_add(c.load(Ordering::SeqCst)));
+    }
+    [BUFFERS_CHANGED.load(Ordering::SeqCst), exact]
+}
+
+/// Whether this thread's last answer to an ask of `[address, address +
+/// len)` came out of [`BUFFERS`] while its count was `changed`, and was the
+/// copy numbered `id` ([`FOUND`]): then it is the answer for as long as the
+/// count stays so, as [`find_ids`] would give it.
+pub(crate) fn answered_from_buffers(address: u64, len: u64, changed: u64, id: u64) -> bool {
+    FOUND.with(|f| {
+        f.borrow()
+            .get(found_at(address, len))
+            .is_some_and(|(a, n, at, _, ids)| (*a, *n, *at) == (address, len, changed) && ids.id == id)
+    })
+}
+
 /// As [`find`], for an ask that only compares which copy it is: the ids
 /// from what this thread remembers, with no hold taken while nothing changed
 /// since (the copy is then still in [`BUFFERS`]: only `buffers()` takes one
