@@ -1635,8 +1635,18 @@ thread_local! {
     /// (one read in nine with 1,024 entries) 5.9 ms a frame of the
     /// translating threads in the lock's own code and 5.4 waiting for it
     /// (profile p10, the boat).
-    static SHAPES_SEEN: std::cell::RefCell<Vec<Option<Shape>>> = const { std::cell::RefCell::new(Vec::new()) };
+    ///
+    /// Kept in [`SHAPES_SEEN_SLOTS`] places by the number's low bits, each
+    /// with its number. By the number itself the table grew with the count
+    /// of shapes on every thread that reads them: 768,000 shapes seven
+    /// minutes into the title's boat mission, some thirty threads with 100
+    /// to 138 MB each (the memory line's own blocks of 32 MB and more, run
+    /// ab_g22), 3.3 GB of a process the PC had 0.1 to 0.5 GB left beside.
+    static SHAPES_SEEN: std::cell::RefCell<Vec<Option<(u32, Shape)>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
+
+/// Places of [`SHAPES_SEEN`] on a thread (some 8 MB).
+const SHAPES_SEEN_SLOTS: usize = 1 << 16;
 
 /// Whether [`view_at`] reads the shapes of placed views from
 /// [`SHAPES_SEEN`] (`VICTORY_SHAPE_CACHE=0`: under the lock, as before).
@@ -1653,17 +1663,23 @@ fn placed_at(i: u32, generation: u32) -> Option<View> {
     let payload = payload(i, generation);
     let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
     let number = (payload >> PLACED_ADDRESS_BITS) as usize;
-    let seen = SHAPES_SEEN.with_borrow(|s| s.get(number).copied().flatten());
+    let slot = number % SHAPES_SEEN_SLOTS;
+    let seen = SHAPES_SEEN.with_borrow(|s| match s.get(slot) {
+        Some(Some((of, shape))) if *of as usize == number => Some(*shape),
+        _ => None,
+    });
     let (unordered, resource, rest) = match seen {
         Some(shape) => shape,
         None => {
             let shape = *views_read().shapes.get(number)?;
-            SHAPES_SEEN.with_borrow_mut(|s| {
-                if s.len() <= number {
-                    s.resize(number + 1, None);
-                }
-                s[number] = Some(shape);
-            });
+            if let Ok(of) = u32::try_from(number) {
+                SHAPES_SEEN.with_borrow_mut(|s| {
+                    if s.is_empty() {
+                        s.resize(SHAPES_SEEN_SLOTS, None);
+                    }
+                    s[slot] = Some((of, shape));
+                });
+            }
             shape
         }
     };
@@ -1870,8 +1886,29 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        record(handle, View::Placed(false, resource, desc));
+        record(handle, View::Placed(false, without_filler(resource), desc));
     }
+}
+
+/// A placed view's resource description without the filler of its layout:
+/// words 1 and 13 (after the dimension, and at the end), where the title
+/// leaves what its stack held (`VICTORY_PLACED_FILLER=1`: kept, as before;
+/// `crate::resource::texture_at` leaves them out of its key by the same
+/// switch).
+///
+/// With them every view of placed memory was a shape of its own as often
+/// as the stack differed ([`Views::shape`]): 768,000 shapes seven minutes
+/// into the title's boat mission and counting (27,000 at its start; the
+/// record has room for 4.2 million, after which views are named by table
+/// entry), each kept for good, and looked up on every thread that reads
+/// views.
+fn without_filler(mut resource: [u32; 14]) -> [u32; 14] {
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
+        resource[1] = 0;
+        resource[13] = 0;
+    }
+    resource
 }
 
 pub(crate) extern "system" fn create_placed_uav(
@@ -1881,7 +1918,7 @@ pub(crate) extern "system" fn create_placed_uav(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        record(handle, View::Placed(true, resource, desc));
+        record(handle, View::Placed(true, without_filler(resource), desc));
     }
 }
 

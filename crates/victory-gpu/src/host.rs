@@ -4530,6 +4530,17 @@ fn joins_asked() -> (usize, usize) {
     if let Some(on) = crate::ab::pick("VICTORY_JOIN_PARTS") {
         return (if on { 8 } else { 1 }, lists);
     }
+    // (Twice as many of both in an A/B run's phases that name
+    // `VICTORY_JOIN_MORE`, or with `VICTORY_JOIN_MORE=1`: the caps ended a
+    // join some three times a frame at the title's boat mission, run ab_g22.)
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_JOIN_MORE") == Some(true) {
+        return (parts * 2, lists * 2);
+    }
+    static MORE: OnceLock<bool> = OnceLock::new();
+    if *MORE.get_or_init(|| std::env::var_os("VICTORY_JOIN_MORE").is_some_and(|v| v == "1")) {
+        return (parts * 2, lists * 2);
+    }
     (parts, lists)
 }
 
@@ -10815,10 +10826,19 @@ fn join_keys<'a>(lists: impl Iterator<Item = &'a [(usize, usize, usize, bool)]>,
     spans
 }
 
+/// [`join_keys`] of the lists' parts. One list's part is its own join
+/// (each copy is in it once): its spans as they are, no table asked.
+fn joined_keys(fronts: &[ListFront], parts: &[usize]) -> Vec<(usize, usize, usize)> {
+    match fronts {
+        [one] => one.copies.iter().filter(|c| c.1 < c.2).map(|c| (c.0, c.1, c.2)).collect(),
+        _ => join_keys(fronts.iter().map(|f| f.copies.as_slice()), parts),
+    }
+}
+
 /// [`join_keys`] of the lists' parts, with their copies.
 fn join_fronts(fronts: &[ListFront], parts: &[usize]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
     if fronts_lean() {
-        return join_keys(fronts.iter().map(|f| f.copies.as_slice()), parts)
+        return joined_keys(fronts, parts)
             .into_iter()
             .map(|(key, from, to)| {
                 let at = key as *const crate::shadow::Shadow;
@@ -11225,7 +11245,7 @@ impl Batch {
                     }
                 }
                 let by_steps = front_spans(touches.into_iter());
-                let by_fronts = join_keys(fronts.iter().map(|f| f.copies.as_slice()), parts);
+                let by_fronts = joined_keys(&fronts, parts);
                 FRONTS_CHECK[1].fetch_add(1, Ordering::Relaxed);
                 if by_steps != by_fronts {
                     let n = FRONTS_CHECK[0].fetch_add(1, Ordering::Relaxed) + 1;
