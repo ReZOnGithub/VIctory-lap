@@ -1236,6 +1236,27 @@ impl Views {
             return None;
         }
         let at = self.shapes.len() as u32;
+        // Diagnostics: which words of a new shape are not those of the new
+        // shape before it (the resource's 14, then the view's 14 without its
+        // address), and what the last few were: said every 16,384 shapes.
+        #[cfg(feature = "diagnostics")]
+        if let Some(last) = self.shapes.last() {
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static DIFFER: [AtomicU64; 28] = [const { AtomicU64::new(0) }; 28];
+            for (i, (a, b)) in last.1.iter().chain(&last.2).zip(shape.1.iter().chain(&shape.2)).enumerate() {
+                if a != b {
+                    DIFFER[i].fetch_add(1, Relaxed);
+                }
+            }
+            if at.is_multiple_of(1 << 14) {
+                let differ: Vec<u64> = DIFFER.iter().map(|d| d.swap(0, Relaxed)).collect();
+                let tail: Vec<String> = self.shapes[self.shapes.len().saturating_sub(4)..]
+                    .iter()
+                    .map(|s| format!("{} {:x?} | {:x?}", u8::from(s.0), s.1, s.2))
+                    .collect();
+                tracing::info!(shapes = at, ?differ, "new shapes of placed views: how often each word was another than in the one before (of 16,384); the last: {}", tail.join(" ;; "));
+            }
+        }
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
         Some(at)
@@ -1886,7 +1907,7 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        record(handle, View::Placed(false, without_filler(resource), desc));
+        record(handle, View::Placed(false, without_filler(resource), without_padding(false, desc)));
     }
 }
 
@@ -1911,6 +1932,47 @@ fn without_filler(mut resource: [u32; 14]) -> [u32; 14] {
     resource
 }
 
+/// A placed view's description without the words its layout leaves unused,
+/// where the title leaves what its stack held too: word 3 of a shader
+/// resource view (the gap before its union; in an unordered access view
+/// that word is data), and word 9 of a buffer view of either kind (past the
+/// buffer's member of the union; the host reads words 4 to 8 of it,
+/// `crate::descriptor::host`). `VICTORY_VIEW_PADDING=1`: kept, as before;
+/// A/B-able.
+///
+/// [`without_filler`] took the same out of the resource's description, and
+/// the shapes of placed views went on being made: 779,000 seven minutes
+/// into the title's boat mission, 110,000 a minute. They are buffer views
+/// (run sh1: of 16,384 new ones in a row 3,400 differed from the one before
+/// in word 3 and 12,400 in word 9, values like 0xbd86a2ac and 0x7ff8), the
+/// same views made again with other leftovers: each a shape and a view of
+/// its own to everything that keeps views apart by their words.
+///
+/// Measured: 27,464 shapes 210 s into a run against 350,009 (runs sh2 and
+/// sh1), the layer's own allocations 1,606 MB against 1,713 and no longer
+/// growing with them; the frame, both ways in one run, +0.05 +-0.14 ms with
+/// the leftovers kept (mean +0.16 +-0.13; run ab_g52, in which the kept
+/// half went on filling the table). The picture the same in both kinds of
+/// phase (four screenshots of that run).
+fn without_padding(unordered: bool, mut desc: [u32; 16]) -> [u32; 16] {
+    const BUFFER: u32 = 1;
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_VIEW_PADDING") == Some(true) {
+        return desc;
+    }
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *KEPT.get_or_init(|| std::env::var_os("VICTORY_VIEW_PADDING").is_some_and(|v| v == "1")) {
+        return desc;
+    }
+    if !unordered {
+        desc[3] = 0;
+    }
+    if desc[1] == BUFFER {
+        desc[9] = 0;
+    }
+    desc
+}
+
 pub(crate) extern "system" fn create_placed_uav(
     _: This,
     resource: *const [u32; 14],
@@ -1918,7 +1980,7 @@ pub(crate) extern "system" fn create_placed_uav(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        record(handle, View::Placed(true, without_filler(resource), desc));
+        record(handle, View::Placed(true, without_filler(resource), without_padding(true, desc)));
     }
 }
 
