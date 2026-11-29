@@ -100,6 +100,8 @@ pub(crate) fn on() -> bool {
 /// took 18 to 20 ms for some 10 ms of work, timeline n6). The thread that
 /// waits has a processor: what it looks at is what a thread of the pass's
 /// would have, the same pieces, each once.
+///
+/// Measured: frame +0.85 +-0.53 ms (A/B run ab_g60). Off.
 pub(crate) fn close_helps() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_CLOSE_HELPS") {

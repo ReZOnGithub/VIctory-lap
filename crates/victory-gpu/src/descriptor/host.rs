@@ -6998,6 +6998,9 @@ pub(crate) fn views_kept_counts() -> [u64; 7] {
 /// the first ask, kept until it is let go; [`crate::shadow::copies_stamp`]).
 /// Textures' bases (their levels, their first shown level) have no such
 /// count and are looked up as before.
+///
+/// Measured at the boat: `check` agreed throughout a whole run (chk1); the
+/// frame -0.69 +-0.53 ms and +0.21 +-0.23 (A/B runs ab_g60, ab_g61). Off.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BasisKept {
     Off,

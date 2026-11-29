@@ -908,6 +908,10 @@ impl Default for BufferSweep {
 /// what they showed: kept so, a span changes only with a slot that changed.
 /// The spans come out in the order the sum gives them (by the first slot
 /// that shows each copy).
+///
+/// Measured at the boat: `check` agreed in every pass of a whole run (chk1);
+/// the frame +0.39 +-0.53 ms and +0.49 +-0.23 (A/B runs ab_g60, ab_g61).
+/// Off.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SpansKept {
     Off,
