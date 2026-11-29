@@ -3536,7 +3536,7 @@ struct Deferred {
     /// standard hash: [`AddressHash`] spreads the addresses of COM objects
     /// badly, and an insert was 300 ns of looking through full groups,
     /// 12 ms a frame for 40,000, profile p8.)
-    kept_once: std::collections::HashSet<usize>,
+    kept_once: Addresses,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -3550,7 +3550,7 @@ struct Deferred {
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
-    textures: std::collections::HashSet<usize>,
+    textures: Addresses,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -10084,6 +10084,16 @@ pub(crate) fn hash_buffer_back(buffer: ID3D12Resource) {
 
 /// A table by a copy's address.
 pub(crate) type ByCopy<T> = std::collections::HashMap<usize, T, std::hash::BuildHasherDefault<AddressHash>>;
+
+/// A set of addresses of ours ([`AddressHash`]). The translating threads ask
+/// such sets some ten thousand times a frame (what a list keeps once, the
+/// textures it asked about); with the standard library's keyed hash that
+/// was 3.3 ms a frame of theirs in making the hashers alone and about as
+/// much in hashing (profile n8).
+pub(crate) type Addresses = std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>;
+
+/// A table by keys of ours that are numbers ([`AddressHash`]).
+pub(crate) type ByNumbers<K, T> = std::collections::HashMap<K, T, std::hash::BuildHasherDefault<AddressHash>>;
 
 /// A hash for addresses of ours: the bits that tell them apart, spread. The
 /// tables it serves are asked 40,000 times a frame, and hold no one's keys

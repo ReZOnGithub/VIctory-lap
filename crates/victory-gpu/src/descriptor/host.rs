@@ -7007,8 +7007,8 @@ thread_local! {
     static KEEPER: std::cell::Cell<*const crate::host::HostList> = const { std::cell::Cell::new(std::ptr::null()) };
     /// The resources this thread had a list keep ([`HostHeap::kept_by_list`]),
     /// for one list and epoch of its: (the list, its epoch), their addresses.
-    static KEPT_SEEN: std::cell::RefCell<((usize, u64), std::collections::HashSet<usize>)> =
-        std::cell::RefCell::new(((0, 0), std::collections::HashSet::new()));
+    static KEPT_SEEN: std::cell::RefCell<((usize, u64), crate::host::Addresses)> =
+        std::cell::RefCell::new(((0, 0), crate::host::Addresses::default()));
 }
 
 /// While it lives, dynamic slots made on this thread have what they view

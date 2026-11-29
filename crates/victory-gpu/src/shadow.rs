@@ -1907,9 +1907,10 @@ impl Drop for Inside {
 /// frame). Taken first with nothing else changed it gained nothing (A/B run
 /// ab_g13: +0.33 +-0.54 ms): the kept threads were in their loops over the
 /// short spans and did not look at the queue its copies went to. With the
-/// queue looked at as well (this switch) the one run made of it did not
+/// queue looked at as well (this switch) the first run made of it did not
 /// tell: +0.27 +-0.52 ms (ab_g14, on a PC busy with other work, its frames
-/// 38 to 44 ms). Off until a run on a quiet PC says more.
+/// 38 to 44 ms). The second did: +0.61 +-0.28 ms (ab_g16). Slower, and
+/// off.
 pub(crate) fn wide_serve_on() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_WIDE_SERVE") {

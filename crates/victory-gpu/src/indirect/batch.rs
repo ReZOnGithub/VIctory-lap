@@ -203,7 +203,7 @@ pub(crate) struct Table {
     /// How many executions each job is charged for so far.
     times: Vec<u32>,
     /// The job of a record (source, offset, kind).
-    known: std::collections::HashMap<(u32, u32, u32), u32>,
+    known: crate::host::ByNumbers<(u32, u32, u32), u32>,
 }
 
 impl Table {

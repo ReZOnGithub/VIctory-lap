@@ -588,7 +588,8 @@ fn stand_respin() -> bool {
 
 fn stand_spin() -> Duration {
     // (Changing while the title runs, `crate::ab`: half a millisecond of
-    // looking awake, to see what the three cost the title's threads.)
+    // looking awake, to see what the three cost the title's threads. A/B
+    // run ab_g16: +0.31 +-0.28 ms with the half; the three stay.)
     #[cfg(feature = "diagnostics")]
     if crate::ab::pick("VICTORY_STAND_SPIN_SHORT") == Some(true) {
         return Duration::from_micros(500);
