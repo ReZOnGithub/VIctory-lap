@@ -521,97 +521,134 @@ struct TitleThread {
     given: i32,
 }
 
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    /// The process's next thread after `thread` (null: its first), opened
+    /// with `access`.
+    fn NtGetNextThread(
+        process: *mut std::ffi::c_void,
+        thread: *mut std::ffi::c_void,
+        access: u32,
+        attributes: u32,
+        flags: u32,
+        next: *mut *mut std::ffi::c_void,
+    ) -> i32;
+}
+
 /// The title's threads at the priorities [`title_priorities`] says, those
-/// that began since the last call too, and those the title has given
-/// another priority since. Called at each frame's end: a comparison and no
-/// more unless what is asked changed or two seconds have passed.
+/// that begin later too, and those the title gives another priority. Called
+/// at each frame's end: it starts the thread that does it, once, and is a
+/// load after that.
+///
+/// A thread of its own, and only this process's threads walked
+/// (`NtGetNextThread`): the look was at the title's present at first, every
+/// two seconds, through a snapshot of every thread of the PC, and that
+/// present took 55 ms longer each time (run n13, frame by frame: one of
+/// 87 to 90 ms and then one of 0, every 57 frames).
 pub(crate) fn settle_title() {
-    use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-    };
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcessId, GetThreadPriority, OpenThread, SetThreadPriority, THREAD_QUERY_INFORMATION,
-        THREAD_SET_INFORMATION,
-    };
-    /// What `GetThreadPriority` says of a thread it cannot ask.
-    const UNKNOWN: i32 = 0x7fff_ffff;
-    let asked = title_priorities();
-    let code = match asked {
-        TitlePriorities::AsSet => i32::MIN,
-        TitlePriorities::Most(n) => n,
-        TitlePriorities::Flat => i32::MAX,
-    };
-    static WAS: AtomicI32 = AtomicI32::new(i32::MIN);
-    static LOOKED: AtomicU64 = AtomicU64::new(0);
-    static SAID: AtomicU64 = AtomicU64::new(0);
-    static BEGAN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    /// The title's threads, and the numbers of the threads that are not
-    /// the title's.
-    static THREADS: std::sync::Mutex<(Vec<TitleThread>, Vec<u32>)> = std::sync::Mutex::new((Vec::new(), Vec::new()));
-    let now = BEGAN.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
-    let changed = WAS.swap(code, Relaxed) != code;
-    let look = LOOKED.load(Relaxed) == 0 || now.saturating_sub(LOOKED.load(Relaxed)) >= 2000;
-    if !changed && !look {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    if title_priorities() == TitlePriorities::AsSet && !changed_ever() {
         return;
     }
-    // (Nothing was ever changed and nothing is to be: no look at all.)
-    if asked == TitlePriorities::AsSet && LOOKED.load(Relaxed) == 0 && !changed_ever() {
-        return;
-    }
-    let mut threads = THREADS.lock().unwrap_or_else(|e| e.into_inner());
-    let (title, others) = &mut *threads;
-    let mut new = 0;
-    if look {
-        LOOKED.store(now.max(1), Relaxed);
-        /// `ThreadQuerySetWin32StartAddress`.
-        const START: i32 = 9;
-        // SAFETY: a snapshot of our own, walked with a sized entry; the
-        // handles of the title's threads stay open, the others are closed.
-        unsafe {
-            let own = GetCurrentProcessId();
-            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-            if snapshot != INVALID_HANDLE_VALUE {
-                let mut entry = THREADENTRY32 {
-                    dwSize: size_of::<THREADENTRY32>() as u32,
-                    ..Default::default()
-                };
-                let mut more = Thread32First(snapshot, &mut entry) != 0;
-                while more {
-                    let id = entry.th32ThreadID;
-                    if entry.th32OwnerProcessID == own && !others.contains(&id) && !title.iter().any(|t| t.id == id) {
-                        let thread = OpenThread(THREAD_QUERY_INFORMATION | THREAD_SET_INFORMATION, 0, id);
-                        let mut start = 0usize;
-                        if !thread.is_null()
-                            && NtQueryInformationThread(thread, START, (&raw mut start).cast(), 8, std::ptr::null_mut()) >= 0
-                            && in_title_image(start)
-                        {
-                            let set = GetThreadPriority(thread);
-                            title.push(TitleThread { id, handle: thread as usize, set, given: set });
-                            new += 1;
-                        } else {
-                            if !thread.is_null() {
-                                CloseHandle(thread);
-                            }
-                            others.push(id);
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("victory-title-priorities".into()).spawn(|| {
+            let mut title: Vec<TitleThread> = Vec::new();
+            let mut others: Vec<u32> = Vec::new();
+            let mut was = None;
+            let mut said = false;
+            let mut round = 0u32;
+            loop {
+                let asked = title_priorities();
+                let changed = was != Some(asked);
+                was = Some(asked);
+                // (What is asked, four times a second; the threads there
+                // are, every two seconds.)
+                let new = if round.is_multiple_of(8) { title_threads(&mut title, &mut others) } else { 0 };
+                round = round.wrapping_add(1);
+                if changed || new != 0 || round % 8 == 1 {
+                    let lowered = title_given(&mut title, asked);
+                    // Said when what is asked changes, and for the first
+                    // time once the title's threads are there (some forty
+                    // begin while it loads).
+                    if (changed && !title.is_empty()) || (title.len() >= 40 && !std::mem::replace(&mut said, true)) {
+                        let mut by: std::collections::BTreeMap<i32, usize> = std::collections::BTreeMap::new();
+                        for thread in &title {
+                            *by.entry(thread.set).or_default() += 1;
                         }
+                        tracing::info!(
+                            asked = ?asked,
+                            threads = title.len(),
+                            new,
+                            changed = lowered,
+                            as_the_title_set_them = ?by,
+                            "the title's threads' priorities (VICTORY_TITLE_PRIORITY_MOST)"
+                        );
                     }
-                    more = Thread32Next(snapshot, &mut entry) != 0;
                 }
-                CloseHandle(snapshot);
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        });
+    });
+}
+
+/// Looks for threads of this process not seen before; those that began in
+/// an image of the title's go to `title`, with their priority as it is, the
+/// rest to `others`. How many came to `title`.
+fn title_threads(title: &mut Vec<TitleThread>, others: &mut Vec<u32>) -> usize {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetThreadId, GetThreadPriority, THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION,
+    };
+    /// `ThreadQuerySetWin32StartAddress`.
+    const START: i32 = 9;
+    let mut new = 0;
+    let mut thread = std::ptr::null_mut();
+    // SAFETY: our own process's threads, one handle at a time; the handles
+    // of the title's threads stay open, the others are closed.
+    unsafe {
+        loop {
+            let mut next = std::ptr::null_mut();
+            let status = NtGetNextThread(GetCurrentProcess(), thread, THREAD_QUERY_INFORMATION | THREAD_SET_INFORMATION, 0, 0, &mut next);
+            // (The one before is done with, unless it was kept.)
+            if !thread.is_null() && !title.iter().any(|t| t.handle == thread as usize) {
+                CloseHandle(thread);
+            }
+            if status < 0 || next.is_null() {
+                break;
+            }
+            thread = next;
+            let id = GetThreadId(thread);
+            if others.contains(&id) || title.iter().any(|t| t.id == id) {
+                continue;
+            }
+            let mut start = 0usize;
+            if NtQueryInformationThread(thread, START, (&raw mut start).cast(), 8, std::ptr::null_mut()) >= 0 && in_title_image(start) {
+                let set = GetThreadPriority(thread);
+                title.push(TitleThread { id, handle: thread as usize, set, given: set });
+                new += 1;
+            } else {
+                others.push(id);
             }
         }
     }
+    new
+}
+
+/// Gives each of `title` the priority `asked` says; a thread whose priority
+/// is not the one given here last has the title's own word since. How many
+/// are not as the title set them.
+fn title_given(title: &mut [TitleThread], asked: TitlePriorities) -> usize {
+    use windows_sys::Win32::System::Threading::{GetThreadPriority, SetThreadPriority};
+    /// What `GetThreadPriority` says of a thread it cannot ask.
+    const UNKNOWN: i32 = 0x7fff_ffff;
     let mut lowered = 0;
     for thread in title.iter_mut() {
-        // SAFETY: a handle kept open (a thread that ended is not asked: its
-        // handle answers with the unknown priority).
+        // SAFETY: a handle kept open (a thread that ended answers with the
+        // unknown priority and is left alone).
         let has = unsafe { GetThreadPriority(thread.handle as _) };
         if has == UNKNOWN {
             continue;
         }
-        // (Another than was given here: the title's own word since.)
         if has != thread.given {
             thread.set = has;
         }
@@ -627,22 +664,7 @@ pub(crate) fn settle_title() {
         thread.given = want;
         lowered += usize::from(want != thread.set);
     }
-    // Said when what is asked changes, and for the first time once the
-    // title's threads are there (some forty begin while it loads).
-    if (changed && !title.is_empty()) || (title.len() >= 40 && SAID.swap(1, Relaxed) == 0) {
-        let mut by: std::collections::BTreeMap<i32, usize> = std::collections::BTreeMap::new();
-        for thread in title.iter() {
-            *by.entry(thread.set).or_default() += 1;
-        }
-        tracing::info!(
-            asked = ?asked,
-            threads = title.len(),
-            new,
-            changed = lowered,
-            as_the_title_set_them = ?by,
-            "the title's threads' priorities (VICTORY_TITLE_PRIORITY_MOST)"
-        );
-    }
+    lowered
 }
 
 /// Whether an A/B run may change what [`title_priorities`] says (then the

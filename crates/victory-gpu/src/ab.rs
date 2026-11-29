@@ -96,6 +96,16 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     }
     let bits = |number: u64| (number % (1 << asked.switches.len())) as u32;
     let (was, will) = (bits(p.number), bits(number));
+    // (`VICTORY_AB_FRAMES=1`: the phase's frames one by one, in their order,
+    // in tenths of a millisecond: which ones are long, and how they follow
+    // one another.)
+    {
+        static EACH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *EACH.get_or_init(|| std::env::var_os("VICTORY_AB_FRAMES").is_some_and(|v| v == "1")) {
+            let each: Vec<String> = p.frames.iter().map(|ms| format!("{:.0}", ms * 10.0)).collect();
+            tracing::info!("A/B phase {} frames: {}", p.number, each.join(" "));
+        }
+    }
     let (mean, median, most) = summary(&mut p.frames);
     let on: Vec<&str> = asked.switches.iter().enumerate().filter(|(n, _)| was >> n & 1 != 0).map(|(_, s)| s.as_str()).collect();
     tracing::info!(
