@@ -1941,7 +1941,11 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let made = self.tables(list, &t.tables, compute);
+            // (The stand-in for the indirect light and the light probe find
+            // views in the tables made here by themselves: theirs are made
+            // whole, `VICTORY_TABLE_CBV_SKIP`.)
+            let whole = stage.shader.ambient.is_some() || stage.shader.probe.is_some();
+            let made = self.tables(list, &t.tables, compute, whole);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -3886,11 +3890,15 @@ impl State {
     /// shader reads through slots of their own ([`State::table_cbvs`]) is
     /// not made afresh for them: its other entries are mirrored in the
     /// title's slots, as a table without a constant buffer's are.
+    ///
+    /// `whole`: the tables are made with all their slots whatever
+    /// [`cbv_skip`] says (host code of ours reads views in them).
     pub(crate) fn tables(
         &mut self,
         list: &HostList,
         plan: &TablePlan,
         compute: bool,
+        whole: bool,
     ) -> Few<(u8, u32), 16> {
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
@@ -4097,6 +4105,22 @@ impl State {
                 }
                 // With [`table_by_content`]: whatever its address.
                 ((if table_by_content() { heap.start } else { table }, n, h.0), shape.0)
+            };
+            // Whether its constant buffers' own slots are left out
+            // ([`cbv_skip`]): a table whose constant buffers the shader reads
+            // through slots of their own and nothing through the table's base
+            // but the views its entries name, with no views picked by a root
+            // constant (which slots those are changes from draw to draw).
+            let skip = (!whole && group.apart && group.has_cbv && group.indexed.is_empty() && !templating)
+                .then(cbv_skip)
+                .filter(|m| *m != CbvSkip::Off);
+            // A table made so is this program's only: known by the program
+            // too. One made whole before in the list serves it as well.
+            let key = match skip {
+                Some(CbvSkip::On | CbvSkip::Poison) if !self.fresh_tables.contains_key(&key) => {
+                    (key.0, key.1, key.2 ^ (std::ptr::from_ref(plan) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 1)
+                }
+                _ => key,
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
@@ -4317,8 +4341,33 @@ impl State {
                 TESTED_DEPTH.set((depth_before.0, false));
             }
             // The whole range: a shader may index past the entries its
-            // used-resource list names (descriptor arrays).
+            // used-resource list names (descriptor arrays). (But with
+            // [`cbv_skip`] the constant buffers' own slots, which it does not
+            // read: `skip` above.)
+            #[cfg(feature = "diagnostics")]
+            let mut skipped = [0u64; 2];
             for k in 0..n {
+                if let Some(mode) = skip
+                    && let Some(size) = unread_constant(group, table, k)
+                {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        skipped[0] += 1;
+                        skipped[1] += u64::from(size);
+                    }
+                    match mode {
+                        CbvSkip::On => {
+                            host.make_null(first + k);
+                            continue;
+                        }
+                        CbvSkip::Poison => {
+                            poison_constant(list, host, size, first + k);
+                            continue;
+                        }
+                        // (`count`: made as before.)
+                        _ => {}
+                    }
+                }
                 let listed = slot_afresh(list, heap, host, group, &selected, table, title_first, recording, list_views, k, first + k);
                 let Some(slots) = build.as_mut() else {
                     continue;
@@ -4336,6 +4385,12 @@ impl State {
                     None => TemplateSlot::Again,
                 };
                 slots.push(made_from);
+            }
+            #[cfg(feature = "diagnostics")]
+            if skipped[0] > 0 {
+                CBV_SKIPPED[0].fetch_add(1, Ordering::Relaxed);
+                CBV_SKIPPED[1].fetch_add(skipped[0], Ordering::Relaxed);
+                CBV_SKIPPED[2].fetch_add(skipped[1], Ordering::Relaxed);
             }
             if let (Some(slots), Some(generation), Some(key)) = (build, generation, template_key) {
                 let depth = TESTED_DEPTH.get().1;
@@ -5253,8 +5308,16 @@ fn apart_text(f: f64) -> String {
     }
     let [read_in_place, made, found, kept, uav, indexed, past] =
         std::array::from_fn(|i| APART[i].swap(0, Ordering::Relaxed) as f64 / f);
+    let [skip_tables, skip_slots, skip_bytes] = std::array::from_fn(|i| CBV_SKIPPED[i].swap(0, Ordering::Relaxed) as f64 / f);
+    let skip_mode = match cbv_skip() {
+        CbvSkip::Off => "off",
+        CbvSkip::On => "on",
+        CbvSkip::Count => "count",
+        CbvSkip::Poison => "poison",
+    };
     format!(
-        "{direct}; constant buffers apart: {read_in_place:.0} tables read in place, {made:.0} slots made for their constant buffers and {found:.0} found made in the list; made afresh all the same: {kept:.0} read through the base, {uav:.0} with unordered views, {indexed:.0} with views picked by a constant, {past:.0} past the host heap; {} pipelines' user data in a root constant buffer for room",
+        "{direct}; constant buffers apart: {read_in_place:.0} tables read in place, {made:.0} slots made for their constant buffers and {found:.0} found made in the list; made afresh all the same: {kept:.0} read through the base, {uav:.0} with unordered views, {indexed:.0} with views picked by a constant, {past:.0} past the host heap; their own slots in tables made afresh left out (VICTORY_TABLE_CBV_SKIP {skip_mode}; with count: would be): {skip_slots:.0} in {skip_tables:.0} tables, {:.1} KB of constant buffers not copied; {} pipelines' user data in a root constant buffer for room",
+        skip_bytes / 1024.0,
         crate::pipeline::host::USER_DATA_BY_VIEW.load(Ordering::Relaxed)
     )
 }
@@ -5296,6 +5359,106 @@ fn constant_slot(
     list.defer_constants(to, address as *const u8, size as usize, slot);
     host.constant_at(index, &buffer, gpu, size);
 }
+
+/// What a table made afresh does with the slots of its constant buffers when
+/// the shader reads those through slots of their own
+/// (`VICTORY_TABLE_CBV_SKIP`; with `VICTORY_TABLE_CBV_APART=1`): `0` or
+/// unset, they are made as before (their bytes copied at submission); `1`,
+/// they are made null; `count`, made as before, and counted on the "tables
+/// made afresh" line as those that would be left out; `poison`, made to show
+/// a constant buffer of NaNs (a check: any shader that did read one would
+/// draw visibly wrong). Also one of the switches that change while the
+/// title runs (`crate::ab`: `1`, or the mode the variable names, in the
+/// phases that have its bit).
+///
+/// Why: with the constant buffers apart, a table that holds one is read in
+/// place, and still made afresh, all of its slots, when it reaches past the
+/// title slots the host heap has (4,582 tables a frame at the boat, run n17)
+/// or holds unordered views (1,464): each of its constant buffers got a slot
+/// of upload memory, its bytes copied at the list's submission, by the
+/// thread that prepares submissions or a step on the card, and a constant
+/// buffer view, though the shader reads that constant buffer through the
+/// slot `State::table_cbvs` made for it (which a list makes once for the
+/// same bytes: 13,951 of 16,717 found made a frame, n17). Such a table is a
+/// shader's whose code reads nothing through the table's base but the views
+/// its entries name (`victory_shader::emit::USER_TABLE_KEPT` marks one that
+/// may, and then it is not `TableGroup::apart`): the table read in place has
+/// its constant buffers' slots left as the title has them already, never
+/// brought up to date for a draw, and draws right.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CbvSkip {
+    Off,
+    On,
+    Count,
+    Poison,
+}
+
+fn cbv_skip() -> CbvSkip {
+    static MODE: std::sync::OnceLock<CbvSkip> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_TABLE_CBV_SKIP").as_deref().map(str::trim) {
+        Ok("1") => CbvSkip::On,
+        Ok("count") => CbvSkip::Count,
+        Ok("poison") => CbvSkip::Poison,
+        _ => CbvSkip::Off,
+    });
+    // (Asked for every table made afresh: the switch's number is looked up
+    // once, as `crate::ab::pick` would each time.)
+    #[cfg(feature = "diagnostics")]
+    {
+        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_TABLE_CBV_SKIP")) {
+            return match (crate::ab::on(bit), mode) {
+                (false, _) => CbvSkip::Off,
+                (true, CbvSkip::Count | CbvSkip::Poison) => mode,
+                (true, _) => CbvSkip::On,
+            };
+        }
+    }
+    mode
+}
+
+/// The bytes of the constant buffer that slot `k` of the title's table at
+/// `table` names, if the shader reads it through a slot of its own and the
+/// slot itself is none of its views ([`cbv_skip`]): no entry of `group`
+/// names it as another kind of view. Only the slots that an entry names as a
+/// constant buffer, or whose record names one whole, are looked up.
+fn unread_constant(group: &TableGroup, table: u64, k: u32) -> Option<u32> {
+    let mut constant = false;
+    for u in group.entries.iter().filter(|u| u.table_offset_dwords / 8 == k) {
+        if u.kind != ResourceType::Cbv {
+            return None;
+        }
+        constant = true;
+    }
+    let handle = table + u64::from(k) * 32;
+    if !constant && !crate::descriptor::record_at(handle).is_some_and(crate::descriptor::record_is_constant) {
+        return None;
+    }
+    match crate::descriptor::view(handle) {
+        Some(View::Constant(_, size)) => Some(size),
+        _ => None,
+    }
+}
+
+/// `VICTORY_TABLE_CBV_SKIP=poison`: dynamic slot `index` shows a constant
+/// buffer of `size` bytes (256 at least) that are all NaN, written now into
+/// upload memory the list holds; a null view if it has none.
+fn poison_constant(list: &HostList, host: &crate::descriptor::host::HostHeap, size: u32, index: u32) {
+    let bytes = size.clamp(256, 64 << 10).next_multiple_of(256);
+    let Some((buffer, gpu, to)) = list.scratch_held(u64::from(bytes)) else {
+        host.make_null(index);
+        return;
+    };
+    // SAFETY: `to` is mapped upload memory of `bytes` bytes (a multiple of
+    // 4) that the list holds until it is reset and nothing else writes.
+    unsafe { std::slice::from_raw_parts_mut(to.cast::<u32>(), (bytes / 4) as usize).fill(0x7fc0_0000) };
+    host.constant_at(index, &buffer, gpu, bytes);
+}
+
+/// [`cbv_skip`] since the last line: tables with slots left out (or that
+/// would be, `count`), those slots, and their constant buffers' bytes.
+#[cfg(feature = "diagnostics")]
+static CBV_SKIPPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Beside the "tables made afresh" line, over `f` frames: what the views a
 /// thread keeps across recordings (`VICTORY_VIEWS_KEPT`) and the lock-free
@@ -5772,6 +5935,45 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+    }
+}
+
+#[cfg(test)]
+mod cbv_skip_tests {
+    use super::{TableGroup, unread_constant};
+    use victory_shader::{ResourceType, RootType, UsedResource};
+
+    fn entry(kind: ResourceType, dword: u32) -> UsedResource {
+        UsedResource { kind, root: RootType::Table, table_offset_dwords: dword, lower_bound: 0, stride: 0, dwords: 8, user_data: 0, slot: 0 }
+    }
+
+    #[test]
+    fn only_constant_buffers_no_other_entry_names_are_left_out() {
+        // Five slots of 32 bytes: a constant buffer an entry names as one, a
+        // view an entry names, a constant buffer no entry names, a constant
+        // buffer an entry names as a shader resource, nothing.
+        let constant = crate::descriptor::constant_record(0x1_2340_0000, 512).expect("a record");
+        let mut table = [0u32; 8 * 5];
+        table[0..3].copy_from_slice(&constant);
+        table[8..11].copy_from_slice(&[crate::descriptor::VIEW_TAG, 7, 3]);
+        table[16..19].copy_from_slice(&constant);
+        table[24..27].copy_from_slice(&constant);
+        let group = TableGroup {
+            slot: 0,
+            has_cbv: true,
+            apart: true,
+            has_uav: false,
+            max_dword: 24,
+            entries: vec![entry(ResourceType::Cbv, 0), entry(ResourceType::Srv, 8), entry(ResourceType::Srv, 24)],
+            indexed: Vec::new(),
+            by_descriptor: Vec::new(),
+        };
+        let base = table.as_ptr() as u64;
+        assert_eq!(unread_constant(&group, base, 0), Some(512));
+        assert_eq!(unread_constant(&group, base, 1), None);
+        assert_eq!(unread_constant(&group, base, 2), Some(512));
+        assert_eq!(unread_constant(&group, base, 3), None);
+        assert_eq!(unread_constant(&group, base, 4), None);
     }
 }
 

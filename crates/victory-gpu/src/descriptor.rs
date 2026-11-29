@@ -1200,6 +1200,14 @@ fn constant_words(address: u64, size: u32) -> Option<[u32; 2]> {
     Some(kind_words(CONSTANT, code << CONSTANT_ADDRESS_BITS | address))
 }
 
+/// The whole record of a constant buffer view named whole
+/// ([`constant_words`]), for tests elsewhere.
+#[cfg(test)]
+pub(crate) fn constant_record(address: u64, size: u32) -> Option<[u32; 3]> {
+    let [i, generation] = constant_words(address, size)?;
+    Some([VIEW_TAG, i, generation])
+}
+
 /// The constant buffer view [`constant_words`] named.
 fn constant_of(i: u32, generation: u32) -> View {
     let payload = payload(i, generation);
