@@ -1775,12 +1775,18 @@ struct Workers {
 /// Waits awake until `there` says so, `VICTORY_WIDE_SPIN` microseconds at
 /// most (0, the default: not at all): asleep, a thread is woken in 50 us and
 /// more, 95 times a frame.
-fn spin(there: impl Fn() -> bool) {
+pub(crate) fn spin(there: impl Fn() -> bool) {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    // (Not at all unless set. 200 us here, at `crate::land`'s pool and at
+    // the sending thread's line, with the long spans first, measured
+    // together: +0.26 +-0.33 ms a frame, the thread that prepares
+    // submissions working as long and standing 2.44 ms a frame at value
+    // waits against 1.45, A/B run ab_g19. Awake, at its priority, it takes
+    // a processor from the title's threads it then waits for.)
     let most = *MOST.get_or_init(|| std::env::var("VICTORY_WIDE_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
     // (Changing while the title runs, `crate::ab`: 200 us or none.)
     #[cfg(feature = "diagnostics")]
-    let most = crate::ab::pick("VICTORY_WIDE_SPIN").map_or(most, |on| if on { 200 } else { 0 });
+    let most = crate::host::batch_pick("VICTORY_WIDE_SPIN").map_or(most, |on| if on { 200 } else { 0 });
     if most == 0 {
         return;
     }

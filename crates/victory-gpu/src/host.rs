@@ -3011,6 +3011,13 @@ pub(crate) fn send_flush(at: Flush) {
     // (`prelude_beside`) cost the threads that need the line empty.
     #[cfg(feature = "diagnostics")]
     let waiting = (line.done < given).then(std::time::Instant::now);
+    if line.done < given {
+        // Awake a moment first (`crate::shadow::spin`): what is waited for
+        // is mostly one call of the driver's on the sending thread.
+        drop(line);
+        crate::shadow::spin(|| sender.line.try_lock().is_ok_and(|line| line.done >= given));
+        line = sender.line.lock().unwrap_or_else(|e| e.into_inner());
+    }
     while line.done < given {
         line = sender.done.wait(line).unwrap_or_else(|e| e.into_inner());
     }
@@ -4411,23 +4418,72 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
         }
         places.reserve(pending.len());
     }
+    // One refresh of a copy over `[from, to)`, or a list's refreshes of it
+    // together.
+    // (`known`, with the check: whether shaders may be writing a copy, as
+    // first found, for both ways alike; a flight may land between them.)
+    let refreshed = |spans: &mut Vec<(Arc<crate::shadow::Shadow>, usize, usize)>,
+                     places: &mut ByCopy<Option<usize>>,
+                     known: &mut Option<ByCopy<bool>>,
+                     shadow: &Arc<crate::shadow::Shadow>,
+                     from: usize,
+                     to: usize| {
+        let at = Arc::as_ptr(shadow) as usize;
+        if pending.as_ref().is_some_and(|p| !p.contains(&at)) {
+            return;
+        }
+        let place = places.entry(at).or_insert_with(|| {
+            let writing = match known {
+                Some(known) => *known.entry(at).or_insert_with(|| shadow.writes_pending()),
+                None => shadow.writes_pending(),
+            };
+            writing.then(|| {
+                spans.push((shadow.clone(), from, to));
+                spans.len() - 1
+            })
+        });
+        if let Some(i) = *place {
+            let s = &mut spans[i];
+            (s.1, s.2) = (s.1.min(from), s.2.max(to));
+        }
+    };
+    let by_fronts = under_fronts();
+    let check = by_fronts && list_fronts() == Summary::Check;
+    // (With the check: what the steps give, beside.)
+    let mut stepped: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+    let mut stepped_places: ByCopy<Option<usize>> = ByCopy::default();
+    let mut known: Option<ByCopy<bool>> = check.then(ByCopy::default);
     for list in runs {
-        for step in &list.deferred().copies {
-            if let Step::Refresh(shadow, address, len) = step {
-                let at = Arc::as_ptr(shadow) as usize;
-                if pending.as_ref().is_some_and(|p| !p.contains(&at)) {
-                    continue;
+        let deferred = list.deferred();
+        match deferred.fronts.as_ref().filter(|_| by_fronts) {
+            Some(fronts) => {
+                for ((_, shadow), &(from, to)) in fronts.front.shadows.iter().zip(&fronts.asked) {
+                    refreshed(&mut spans, &mut places, &mut known, shadow, from, to);
                 }
-                let place = places.entry(at).or_insert_with(|| {
-                    shadow.writes_pending().then(|| {
-                        spans.push((shadow.clone(), *address, *address + *len));
-                        spans.len() - 1
-                    })
-                });
-                if let Some(i) = *place {
-                    let s = &mut spans[i];
-                    (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len));
+            }
+            None => {
+                for step in &deferred.copies {
+                    if let Step::Refresh(shadow, address, len) = step {
+                        refreshed(&mut spans, &mut places, &mut known, shadow, *address, *address + *len);
+                    }
                 }
+            }
+        }
+        if check {
+            for step in &deferred.copies {
+                if let Step::Refresh(shadow, address, len) = step {
+                    refreshed(&mut stepped, &mut stepped_places, &mut known, shadow, *address, *address + *len);
+                }
+            }
+        }
+    }
+    if check {
+        let key = |s: &[(Arc<crate::shadow::Shadow>, usize, usize)]| s.iter().map(|(c, a, b)| (Arc::as_ptr(c) as usize, *a, *b)).collect::<Vec<_>>();
+        FRONTS_CHECK[1].fetch_add(1, Ordering::Relaxed);
+        if key(&spans) != key(&stepped) {
+            let n = FRONTS_CHECK[0].fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::warn!(n, kept = spans.len(), steps = stepped.len(), "a submission's lists' kept spans differ from their steps: the copies shaders may be writing (VICTORY_LIST_FRONTS=check)");
             }
         }
     }
@@ -10495,10 +10551,42 @@ fn own_heaps_unsynced() -> bool {
 const LONG_SPAN: usize = 1 << 20;
 
 /// Whether the long spans of a submission's refreshes in front are the
-/// first pieces of work the kept threads take, the longest first: with
-/// `crate::shadow::wide_serve_on`, which says why (`VICTORY_WIDE_SERVE`).
+/// first pieces of work the kept threads take, the longest first
+/// (`VICTORY_LONG_SPANS_FIRST=1`, or with `crate::shadow::wide_serve_on`,
+/// which says why; off: no gain shown, alone +0.33 +-0.54 ms in A/B run
+/// ab_g13, with the waits awake +0.26 +-0.33 in ab_g19; A/B-able by itself).
 fn long_spans_first() -> bool {
-    crate::shadow::wide_serve_on()
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = batch_pick("VICTORY_LONG_SPANS_FIRST") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LONG_SPANS_FIRST").is_some_and(|v| v == "1")) || crate::shadow::wide_serve_on()
+}
+
+/// Diagnostics: `switch` as an A/B run has it now, by its own name or, for
+/// the changes measured together, by `VICTORY_BATCH2`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn batch_pick(switch: &str) -> Option<bool> {
+    crate::ab::pick(switch).or_else(|| crate::ab::pick("VICTORY_BATCH2"))
+}
+
+/// Whether [`stale_under_flights`] takes each list's refreshes per copy from
+/// what was found at its close (`Fronts`), not from its steps
+/// (`VICTORY_UNDER_FRONTS=0`: from the steps, as before; A/B-able; with
+/// `VICTORY_LIST_FRONTS=check` both, compared).
+///
+/// With copies shaders may be writing, every submission's lists were gone
+/// through step by step once more for the span each such copy is refreshed
+/// over (some 20,000 refreshes a frame): the same spans the lists keep since
+/// `list_fronts`.
+fn under_fronts() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = batch_pick("VICTORY_UNDER_FRONTS") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UNDER_FRONTS").is_none_or(|v| v != "0"))
 }
 
 /// What a closed list's steps say of its refreshes, kept with them

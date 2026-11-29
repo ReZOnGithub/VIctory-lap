@@ -309,6 +309,13 @@ impl Pool {
         let mut state = self.state();
         // (After a panic here: nothing more is begun.)
         state.work = None;
+        if state.running > 0 {
+            // Awake a moment first, as `crate::shadow::wide` waits: the
+            // others are mostly in their last piece.
+            drop(state);
+            crate::shadow::spin(|| self.state.try_lock().is_ok_and(|s| s.running == 0));
+            state = self.state();
+        }
         while state.running > 0 {
             state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
         }
