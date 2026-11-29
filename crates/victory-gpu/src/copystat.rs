@@ -338,6 +338,12 @@ pub(crate) fn card_waited(us: u64, what: impl FnOnce() -> String) {
 /// bits for `both`. For timing only: without the waits a shader may read
 /// what another has not finished writing.
 pub(crate) fn barrier_test() -> u8 {
+    // (In an A/B run's phases that name `VICTORY_BT_GROUPS` or
+    // `VICTORY_BT_INDIRECT`: their bits while they are on.)
+    if crate::ab::bit("VICTORY_BT_GROUPS").is_some() || crate::ab::bit("VICTORY_BT_INDIRECT").is_some() {
+        return u8::from(crate::ab::pick("VICTORY_BT_GROUPS") == Some(true))
+            | u8::from(crate::ab::pick("VICTORY_BT_INDIRECT") == Some(true)) << 1;
+    }
     static TEST: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *TEST.get_or_init(|| match std::env::var("VICTORY_BARRIER_TEST").as_deref() {
         Ok("groups") => 1,

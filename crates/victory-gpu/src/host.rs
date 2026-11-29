@@ -10927,6 +10927,7 @@ static FRONTS_CHECK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::ato
 /// For the frame line, with `VICTORY_SEND_TAKE_BESIDE=check`.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn send_beside_line() -> Option<String> {
+    tracing::info!("{}", send::memory_line());
     send::beside_line()
 }
 

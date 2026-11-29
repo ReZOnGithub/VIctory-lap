@@ -135,6 +135,28 @@ fn on_card() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
 }
 
+/// The least a submission's memory is made with (`VICTORY_SEND_MEMORY_KB`,
+/// 8192 unless set).
+///
+/// Measured with 256: 16 buffers of 844 MB made in a run in all, 12 of
+/// 331 MB waiting to be used again at its end (the big ones from the
+/// world's loading); the PC had no more memory free for it and read as
+/// many pages back from disk (runs n17 and n13). So few submissions hold
+/// memory at a time that the least makes no difference: left as it was.
+fn least() -> u64 {
+    static LEAST: OnceLock<u64> = OnceLock::new();
+    *LEAST.get_or_init(|| {
+        std::env::var("VICTORY_SEND_MEMORY_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(8192, |kb| kb.clamp(64, 64 << 10)) << 10
+    })
+}
+
+/// For the memory line: the memory submissions' sends come from that waits
+/// to be used again, how many and their megabytes.
+pub(super) fn spare() -> (usize, f64) {
+    let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    (spare.len(), spare.iter().map(|m| m.size).sum::<u64>() as f64 / (1 << 20) as f64)
+}
+
 fn memory(host: &Host, size: u64) -> Option<Memory> {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -145,12 +167,14 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     }
     // By doubles, so that the next of about this size finds it: what
     // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    let size = size.max(least()).next_power_of_two();
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
         None => host.upload_buffer(size)?,
     };
+    MADE[0].fetch_add(1, Ordering::Relaxed);
+    MADE[1].fetch_add(size, Ordering::Relaxed);
     name(&buffer, || "bytes a submission sends up".into());
     Some(Memory {
         buffer,
@@ -208,6 +232,21 @@ fn take_beside() -> u8 {
 /// they were waited for, bytes compared, and takes that were not the bytes
 /// they came from (must be 0).
 pub(super) static BESIDE_CHECK: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// For the frame line: the memory of sends that waits to be used again
+/// ([`spare`]), and how much was made in all.
+pub(super) fn memory_line() -> String {
+    let (n, mb) = spare();
+    format!(
+        "memory submissions' sends come from (VICTORY_SEND_MEMORY_KB, {} KiB at least each): {n} waiting to be used again {mb:.0} MB; made since the start: {} of {} MB",
+        least() >> 10,
+        MADE[0].load(Ordering::Relaxed),
+        MADE[1].load(Ordering::Relaxed) >> 20
+    )
+}
+
+/// Buffers made by [`memory`] since the start, and their bytes.
+static MADE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// For the frame line, with `VICTORY_SEND_TAKE_BESIDE=check`.
 pub(super) fn beside_line() -> Option<String> {
