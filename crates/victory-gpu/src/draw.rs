@@ -507,11 +507,134 @@ impl Drop for State {
     fn drop(&mut self) {
         if crate::descriptor::host::dyn_batch() {
             give_back_dynamic(&mut self.dynamic);
+        } else {
+            for &(heap, first, n) in &self.dynamic {
+                crate::descriptor::release_dynamic(heap, first, n);
+            }
+        }
+        // Its tables of what the list made, emptied, for the next recording
+        // to begin with (`VICTORY_STATE_POOL`).
+        if state_pool() {
+            Grown::give(self);
+        }
+    }
+}
+
+/// Whether a recording begins with the tables of what a list made (its
+/// tables made afresh, views brought up to date, dynamic slots, root views'
+/// slots) that an earlier recording grew, emptied, instead of new ones
+/// (`VICTORY_STATE_POOL=1`; off: new ones, as before; A/B-able).
+///
+/// The title's lists begin anew at every reset (and their state is taken
+/// whole when they are submitted): every one of some 290 recordings a frame
+/// at the boat grew its eight hash tables and lists from nothing, each
+/// through all its sizes, rehashing at each. Profile p16 found 1.7 ms a
+/// frame of the translating threads rehashing the tables `State::bind` fills,
+/// 1.0 ms growing its lists and 2.0 ms in the allocator under it (some of
+/// that for other things it allocates). What a recording begins with is
+/// empty either way; only the room differs.
+fn state_pool() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        // (Asked at every reset and every state let go of: the number
+        // looked up once.)
+        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_STATE_POOL")) {
+            return crate::ab::on(bit);
+        }
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STATE_POOL").is_some_and(|v| v == "1"))
+}
+
+/// The tables of a [`State`] that grow while its list records, emptied
+/// ([`state_pool`]).
+struct Grown {
+    fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    direct_ready: std::collections::HashMap<u64, (u64, bool)>,
+    entry_ready: std::collections::HashMap<u64, (u64, bool), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    entry_done: Vec<u64>,
+    dynamic: Vec<(usize, u32, u32)>,
+    root_srv_slots: crate::host::ByNumbers<(usize, u64), RootSlot>,
+    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    table_cbv_slots: std::collections::HashMap<(usize, u64, u32), (u32, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+}
+
+/// Emptied tables of states let go of, for the next recordings.
+static GROWN: std::sync::Mutex<Vec<Grown>> = std::sync::Mutex::new(Vec::new());
+
+/// At most so many in [`GROWN`]; and a table that grew past so many entries
+/// is not kept (a list of the frame's biggest few would hold its room).
+const GROWN_MOST: usize = 32;
+const GROWN_ENTRIES_MOST: usize = 8192;
+
+/// [`state_pool`] since the last line: recordings begun, and those that
+/// began with tables from [`GROWN`].
+#[cfg(feature = "diagnostics")]
+static GROWN_TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+impl Grown {
+    /// `state`'s tables, emptied (their entries dropped here, as they would
+    /// have been with the state), into [`GROWN`] if they have room worth
+    /// keeping. `state` keeps new, empty ones. Its dynamic slots are given
+    /// back already (`Drop for State`).
+    fn give(state: &mut State) {
+        let mut grown = Grown {
+            fresh_tables: std::mem::take(&mut state.fresh_tables),
+            direct_ready: std::mem::take(&mut state.direct_ready),
+            entry_ready: std::mem::take(&mut state.entry_ready),
+            entry_done: std::mem::take(&mut state.entry_done),
+            dynamic: std::mem::take(&mut state.dynamic),
+            root_srv_slots: std::mem::take(&mut state.root_srv_slots),
+            root_uav_slots: std::mem::take(&mut state.root_uav_slots),
+            table_cbv_slots: std::mem::take(&mut state.table_cbv_slots),
+        };
+        let room = [
+            grown.fresh_tables.capacity(),
+            grown.direct_ready.capacity(),
+            grown.entry_ready.capacity(),
+            grown.root_srv_slots.capacity(),
+            grown.root_uav_slots.capacity(),
+            grown.table_cbv_slots.capacity(),
+        ];
+        // (A state that never recorded: nothing to keep.)
+        if room.iter().all(|&r| r == 0) || room.iter().any(|&r| r > GROWN_ENTRIES_MOST) {
             return;
         }
-        for &(heap, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, first, n);
+        grown.fresh_tables.clear();
+        grown.direct_ready.clear();
+        grown.entry_ready.clear();
+        grown.entry_done.clear();
+        grown.dynamic.clear();
+        grown.root_srv_slots.clear();
+        grown.root_uav_slots.clear();
+        grown.table_cbv_slots.clear();
+        let mut pool = GROWN.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < GROWN_MOST {
+            pool.push(grown);
         }
+    }
+
+    /// A recording begins on `state` (new, empty): it is given tables from
+    /// [`GROWN`] if there are any.
+    fn take(state: &mut State) {
+        let taken = GROWN.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        #[cfg(feature = "diagnostics")]
+        {
+            GROWN_TAKEN[0].fetch_add(1, Ordering::Relaxed);
+            GROWN_TAKEN[1].fetch_add(u64::from(taken.is_some()), Ordering::Relaxed);
+        }
+        let Some(grown) = taken else {
+            return;
+        };
+        state.fresh_tables = grown.fresh_tables;
+        state.direct_ready = grown.direct_ready;
+        state.entry_ready = grown.entry_ready;
+        state.entry_done = grown.entry_done;
+        state.dynamic = grown.dynamic;
+        state.root_srv_slots = grown.root_srv_slots;
+        state.root_uav_slots = grown.root_uav_slots;
+        state.table_cbv_slots = grown.table_cbv_slots;
     }
 }
 
@@ -1248,6 +1371,10 @@ impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         // The old state let go of on a thread of ours (`crate::host::drop_later_any`).
         crate::host::drop_later_any(Box::new(std::mem::take(self)));
+        // With the room an earlier recording's tables grew (`VICTORY_STATE_POOL`).
+        if state_pool() {
+            Grown::take(self);
+        }
         self.pipeline = pipeline as usize;
     }
 
@@ -5368,7 +5495,9 @@ fn apart_text(f: f64) -> String {
     let [by_list, by_list_first] =
         std::array::from_fn(|i| crate::descriptor::host::KEEP_BY_LIST[i].swap(0, Ordering::Relaxed) as f64 / f);
     let [entries, entries_known] = std::array::from_fn(|i| ENTRY_ONCE[i].swap(0, Ordering::Relaxed) as f64 / f);
-    let direct = format!("draws' tables read in place: {looked:.0} looked through ({moved:.0} of them seen before, the list's epoch moved), {known:.0} found up to date (VICTORY_DIRECT_ONCE); their entries: {entries:.0} brought up to date, {entries_known:.0} found so in the list (VICTORY_ENTRY_ONCE); dynamic slots whose resource their list keeps {by_list:.0}, {by_list_first:.0} of them the list's first of it (VICTORY_KEEP_BY_LIST)");
+    let [begun, pooled] = std::array::from_fn(|i| GROWN_TAKEN[i].swap(0, Ordering::Relaxed) as f64 / f);
+    let pool = if state_pool() { "on" } else { "off" };
+    let direct = format!("draws' tables read in place: {looked:.0} looked through ({moved:.0} of them seen before, the list's epoch moved), {known:.0} found up to date (VICTORY_DIRECT_ONCE); their entries: {entries:.0} brought up to date, {entries_known:.0} found so in the list (VICTORY_ENTRY_ONCE); dynamic slots whose resource their list keeps {by_list:.0}, {by_list_first:.0} of them the list's first of it (VICTORY_KEEP_BY_LIST); recordings begun with an earlier one's emptied tables {pooled:.0} of {begun:.0} (VICTORY_STATE_POOL {pool})");
     if !victory_shader::emit::table_cbvs_apart() {
         return format!("{direct}; constant buffers apart: off");
     }
