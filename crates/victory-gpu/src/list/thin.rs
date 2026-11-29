@@ -219,6 +219,18 @@ static PARTS: AtomicU64 = AtomicU64::new(0);
 /// (`super::cut`).
 fn split() -> usize {
     const USUAL: usize = 6;
+    // (Finer parts in an A/B run's phases that name these: 2 and 3 streams.
+    // Once the thread that prepares submissions was quick, what it stood
+    // for was lists of some 1,500 calls a part still being translated, 5 to
+    // 8 ms each, after the title had submitted them: timeline n11.)
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_THIN_SPLIT_FINER") == Some(true) {
+        return 2;
+    }
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_THIN_SPLIT_FINE") == Some(true) {
+        return 3;
+    }
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_THIN_SPLIT") {
         return if on { USUAL } else { 0 };
