@@ -2350,7 +2350,129 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// title texture (clears, copies) moves its host copy to the state it needs
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    barrier_groups_as(this, count, groups_wait_unneeded(count, groups));
+}
+
+/// What the title's barrier groups hold, read as the PC's structures (a
+/// group: kind, count, address; a global barrier 16 bytes, a texture
+/// barrier 64, a buffer barrier 40, each beginning with sync before and
+/// after and access before and after): whether none of them has a shader's
+/// write to wait for. A global barrier has; so has a buffer barrier that
+/// names unordered access on either side (the title's buffer barriers order
+/// its compute passes), and a texture barrier that names it on both (a
+/// write through a view and then another access through one). A texture
+/// that goes from or to another use changes its host copy's state at that
+/// use, which orders the two by itself. Anything not understood has.
+///
+/// Read where the title calls, while its memory is there
+/// (`crate::list::thin` keeps the answer with the call).
+pub(super) fn groups_wait_unneeded(count: u32, groups: *const u8) -> bool {
+    const UNORDERED: u32 = 0x10;
+    if groups.is_null() || count == 0 || count > 64 {
+        return false;
+    }
+    let mut needed = false;
+    #[cfg(feature = "diagnostics")]
+    let mut kinds = [false; 5];
+    for g in 0..count as usize {
+        // SAFETY: the title passes `count` groups of 16 bytes; each names
+        // its barriers.
+        let (kind, n, at) = unsafe {
+            let group = groups.add(g * 16);
+            (group.cast::<u32>().read_unaligned(), group.add(4).cast::<u32>().read_unaligned(), group.add(8).cast::<usize>().read_unaligned())
+        };
+        let size = match kind {
+            0 => 16,
+            1 => 64,
+            2 => 40,
+            _ => 0,
+        };
+        if size == 0 || at == 0 || n > 4096 {
+            needed = true;
+            #[cfg(feature = "diagnostics")]
+            {
+                kinds[4] = true;
+            }
+            continue;
+        }
+        for i in 0..n as usize {
+            // SAFETY: as above, `n` barriers of the kind's size.
+            let [_, _, before, after] = unsafe { (at as *const u8).add(i * size).cast::<[u32; 4]>().read_unaligned() };
+            let which = match kind {
+                0 => 0,
+                2 if (before | after) & UNORDERED != 0 => 1,
+                2 => 2,
+                _ if before & after & UNORDERED != 0 => 3,
+                _ => continue,
+            };
+            needed |= which != 2;
+            #[cfg(feature = "diagnostics")]
+            {
+                kinds[which] = true;
+            }
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        /// Calls; of them with a global barrier, a buffer barrier with
+        /// unordered access, one without, a texture barrier with unordered
+        /// access on both sides, something not understood; and calls with
+        /// no wait needed.
+        static SEEN: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+        let calls = SEEN[0].fetch_add(1, Relaxed) + 1;
+        for (i, _) in kinds.iter().enumerate().filter(|k| *k.1) {
+            SEEN[i + 1].fetch_add(1, Relaxed);
+        }
+        if !needed {
+            SEEN[6].fetch_add(1, Relaxed);
+        }
+        if calls.is_multiple_of(1 << 16) {
+            let seen = |i: usize| SEEN[i].load(Relaxed);
+            tracing::info!(
+                calls,
+                global = seen(1),
+                buffer_unordered = seen(2),
+                buffer_other = seen(3),
+                texture_unordered_both = seen(4),
+                not_understood = seen(5),
+                no_wait_needed = seen(6),
+                "the title's barrier calls by what they hold (VICTORY_GROUP_WAITS_LEAN)"
+            );
+        }
+    }
+    !needed
+}
+
+/// Whether a barrier call of the title's with no shader's write to wait
+/// for ([`groups_wait_unneeded`]) records no wait
+/// (`VICTORY_GROUP_WAITS_LEAN=1`; off: every call records one, as before;
+/// A/B-able).
+///
+/// Some 840 calls a frame at the title's boat mission, each a wait of the
+/// host list for all shader writes: a stop between draws for the card. With
+/// none of them recorded (and none around the passes that bound indirect
+/// arguments) the card ran some 3 ms a frame less (run bt1,
+/// `VICTORY_BARRIER_TEST=both`, for timing only: 85 % busy against 92 %).
+///
+/// Measured: 36 of 100 calls need none by this (49 hold a buffer barrier
+/// with unordered access, 18 a texture barrier with it on both sides, 4 a
+/// global one); frame -0.17 +-0.12 ms, its mean -0.20 +-0.11 (A/B run
+/// ab_g49). The picture in both kinds of phase, side by side: the same
+/// (four screenshots of that run). Off until a second run says the same.
+#[cfg(windows)]
+fn group_waits_lean() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_GROUP_WAITS_LEAN") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GROUP_WAITS_LEAN").is_some_and(|v| v == "1"))
+}
+
+/// [`barrier_groups`], with what [`groups_wait_unneeded`] said of the call.
+pub(super) fn barrier_groups_as(this: This, count: u32, unneeded: bool) {
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
@@ -2365,13 +2487,16 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         with_state(this, |_, state| state.synced());
+        if unneeded && group_waits_lean() {
+            return;
+        }
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
         unsafe { list.list.barriers(&[barrier]) };
     }
     #[cfg(not(windows))]
-    let _ = (this, count);
+    let _ = (this, count, unneeded);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and

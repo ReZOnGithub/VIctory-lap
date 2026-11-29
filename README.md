@@ -44,10 +44,10 @@ minutes; nobody else has verified them.
 | Boots, first frame | Yes | Windows 10 and 11 (Windows 10 needed the Agility SDK fix below) |
 | Main menu | Yes | 60 fps |
 | In-game | Yes | Played from the start through the prison opening and its cutscenes into the first boat mission |
-| Frame rate in-game | **26 to 28 fps** | Boat mission, open water, 3,500 draws a frame: one plain run averaged 27.0 fps, single readings 25.9 to 28.1 (release build, default settings, quiet PC, 2026-11-28 evening). Two later changes each took 0.5 ms off the 36 to 37 ms frame in same-run comparisons and have no plain run of their own yet. With other programs open and under 400 MB of memory free the same scene averaged 24.4 fps with dips to 20. Before that day's work: 23.8 to 24.3 over four runs. Cutscenes 24 to 28 fps, not measured again |
+| Frame rate in-game | **28 to 30 fps** | Boat mission, open water, 3,500 draws a frame: two plain runs averaged 29.0 and 28.9 fps, single readings 27.4 to 30.4 (release build, default settings, 2026-11-29; runs n12 and n14). The frame is 33.4 to 33.9 ms at the median and 34.4 to 34.7 on average: one frame in ten takes 41 ms or more, and long and short frames often alternate. The PC had 1 to 1.6 GB of memory free and read pages back from disk in nearly every second of the runs. The day before: 27.0 fps. With other programs open and under 400 MB free: 24.4 fps with dips to 20 (2026-11-28). Cutscenes 24 to 28 fps, not measured again |
 | Frame rate in-game with DLSS frame generation (2x) | **43 to 44 fps shown** | Same scene: 21.5 to 22 frames rendered a second and as many generated (DLSS Quality, RTX 5070; Streamline reports 22 presents and 22 generated frames a second, status ok). Generated frames, not rendered ones |
 | Ray tracing (the title's own, `VICTORY_BVH_BUILDER=1`) | **Runs, 19 fps** | Same scene: run average 19.4 fps rendered, single readings 18.7 to 20.0; reflections of the bridge on the water and the shadows are there. Off by default |
-| 30 fps in-game, rendered | No | 26 to 28 fps today on a quiet PC. See "Where the frame time goes" below: on this processor the title's own threads take about 220 ms of CPU a frame before the layer adds its share |
+| 30 fps in-game, rendered | Not yet | 29 fps on average today, 30 at the median, at the boat mission. See "Where the frame time goes" below: on this processor the title's own threads take about 220 ms of CPU a frame before the layer adds its share |
 | Stable | Partly | Four-minute scripted runs repeat without a crash or a lost device; longer sessions were played by hand to the boat mission, not timed |
 
 **What works:** boot, menus, video, save and load, cutscenes, on-foot play and
@@ -56,12 +56,17 @@ under "How it renders".
 
 **What is blocking 30 fps and a "stable" mark:**
 
-- CPU: one thread prepares the title's 37 submissions a frame (about 32.5 ms
-  of work a frame on a 3700X, and it stands waiting for the card and the
-  title some 3 ms more); the title's own threads and the layer's keep all
-  eight cores busy.
-- GPU: about 31 ms of work a frame, nine tenths of it the title's own lists.
-- Memory: 24 to 27 GB of private memory; a 32 GB PC pages now and then.
+- GPU: the card is busy 88 to 92 % of the frame, nine tenths of that the
+  title's own lists. Some 3 ms of it a frame are waits the layer records
+  for the title's barrier calls (840 a frame).
+- CPU: one thread prepares the title's 26 submissions a frame (about 29 ms
+  of work a frame on a 3700X). Two or three of them take it 4 to 8 ms each,
+  and the card has nothing to run meanwhile (3 to 4 ms a frame). The title's
+  own threads and the layer's keep all sixteen processors busy; which thread
+  gets one first decides a millisecond or more (the title's threads are kept
+  from running above the layer's since 2026-11-29).
+- Memory: 26 to 27 GB of private memory; a 32 GB PC reads pages back from
+  disk in nearly every second of play.
 - Picture: the faults listed under "How it renders".
 - Not tested here: AMD and Intel cards, Series X profile, play beyond the
   first boat mission; ray tracing only at the boat mission.
