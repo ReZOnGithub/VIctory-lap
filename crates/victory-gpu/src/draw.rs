@@ -4799,10 +4799,20 @@ impl State {
             },
             None => None,
         };
-        let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
-            .then(|| host_signature(kind, stride))
-            .flatten()
-        else {
+        // Without a lock and without a reference taken, with
+        // `VICTORY_SIGNATURE_QUICK` ([`host_signature_quick`]).
+        let known = matches!(kind, DRAW | INDEXED | DISPATCH | MESH) && signature_quick();
+        let quick = known.then(|| host_signature_quick(kind, stride)).flatten();
+        let held;
+        let Some(signature) = (match quick {
+            Some(signature) => Some(signature),
+            None => {
+                held = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
+                    .then(|| host_signature(kind, stride))
+                    .flatten();
+                held.as_ref()
+            }
+        }) else {
             why("no host signature");
             return false;
         };
@@ -4924,7 +4934,7 @@ impl State {
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
             list.list.ExecuteIndirect(
-                &signature,
+                signature,
                 max,
                 &bounded,
                 at,
@@ -5027,6 +5037,62 @@ fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     let signature = signature?;
     made.push(((kind, stride), signature.clone()));
     Some(signature)
+}
+
+/// Whether an indirect execution finds its host command signature without a
+/// lock and without taking a reference to it ([`host_signature_quick`];
+/// `VICTORY_SIGNATURE_QUICK=1`; off: [`host_signature`] for each, as before;
+/// A/B-able).
+///
+/// Every one of the title's indirect executions, most of its draws (some
+/// 3,500 a frame at the boat), took the one lock of [`host_signature`],
+/// looked the signature up and took a counted reference to it (an atomic on
+/// one object the eight translating threads share), and let go of it after.
+/// Profile n8 (the boat) found those threads waiting 3.28 ms a frame for a
+/// lock in `list::execute_indirect` itself, whose only locks of its own are
+/// that one and the list's state (each list's, which nothing else holds while
+/// it records): with threads that get a processor half the time they want
+/// one, a lock whose holder is put aside is waited for by the others.
+fn signature_quick() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        // (Asked at every indirect execution: the number looked up once.)
+        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_SIGNATURE_QUICK")) {
+            return crate::ab::on(bit);
+        }
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SIGNATURE_QUICK").is_some_and(|v| v == "1"))
+}
+
+/// The signatures [`host_signature_quick`] has given, by (kind, stride),
+/// each kept for the run: the title uses four or five.
+static QUICK_SIGNATURES: [std::sync::OnceLock<((u32, u32), ID3D12CommandSignature)>; 16] =
+    [const { std::sync::OnceLock::new() }; 16];
+
+/// [`host_signature`], borrowed from [`QUICK_SIGNATURES`]: the first slot that
+/// holds it, or the first free one, which is given it (made, or found in
+/// [`host_signature`]'s, under its lock: once for each). Every thread looks in
+/// the same order, so a signature is found in the first slot given it.
+/// `None` if it cannot be made (nothing is kept then, as before) or the
+/// slots are all taken by others (the caller asks [`host_signature`]).
+fn host_signature_quick(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
+    for slot in &QUICK_SIGNATURES {
+        if let Some((key, signature)) = slot.get() {
+            if *key == (kind, stride) {
+                return Some(signature);
+            }
+            continue;
+        }
+        let made = host_signature(kind, stride)?;
+        // (Another thread may have given the slot another one meanwhile.)
+        let (key, signature) = slot.get_or_init(|| ((kind, stride), made));
+        if *key == (kind, stride) {
+            return Some(signature);
+        }
+    }
+    None
 }
 
 /// Gets what a shader reads or writes through a view ready: buffer data
