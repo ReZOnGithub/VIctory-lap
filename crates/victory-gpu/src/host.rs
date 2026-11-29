@@ -2992,15 +2992,57 @@ fn send_later(send: Box<dyn FnOnce()>) {
     send_given(send, false);
 }
 
+/// [`send_later`]; what comes back is done when [`send_done`] of it returns.
+fn send_ticket(send: Box<dyn FnOnce()>) -> u64 {
+    send_given(send, false)
+}
+
+/// Returns when the send [`send_ticket`] gave `ticket` for is done (0: at
+/// once).
+fn send_done(ticket: u64) {
+    if ticket == 0 {
+        return;
+    }
+    let sender = sender();
+    let mut line = sender.line.lock().unwrap_or_else(|e| e.into_inner());
+    while line.done < ticket {
+        line = sender.done.wait(line).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// The place in the sending thread's line of the last Present given to it
+/// ([`present_beside`]; 0: none), and what that Present returned.
+static PRESENT_TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PRESENT_STATUS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Whether the swap chain's Present is called by the sending thread, behind
+/// the lists sent before it, and the thread that prepares submissions goes
+/// on (`VICTORY_PRESENT_BESIDE=0`: that thread waits for the line to be
+/// empty and calls it, as before; A/B-able). Not with frame generation,
+/// whose markers go around the call.
+///
+/// That wait and the call were 1.26 and 0.58 ms a frame of the thread the
+/// frame waits for at the title's boat mission (profile n10), which has the
+/// next frame's submissions to prepare. The frame's next use of the swap
+/// chain waits for the call ([`send_done`]): it names the buffer to draw to.
+fn present_beside() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_PRESENT_BESIDE") {
+        return on && send_beside();
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| send_beside() && std::env::var_os("VICTORY_PRESENT_BESIDE").is_none_or(|v| v != "0"))
+}
+
 /// Gives `send`, a submission's own lists, to the sending thread: counted for
 /// [`stages_depth`] ([`send_room`]).
 fn send_submission(send: Box<dyn FnOnce()>) {
     send_given(send, true);
 }
 
-fn send_given(send: Box<dyn FnOnce()>, submission: bool) {
+fn send_given(send: Box<dyn FnOnce()>, submission: bool) -> u64 {
     let sender = sender();
-    {
+    let ticket = {
         let mut line = sender.line.lock().unwrap_or_else(|e| e.into_inner());
         line.sends.push_back(Sending {
             send,
@@ -3017,8 +3059,10 @@ fn send_given(send: Box<dyn FnOnce()>, submission: bool) {
             SENDING[3].fetch_max(line.sends.len() as u64, Ordering::Relaxed);
             SENDING[4].fetch_max(line.submissions.0 - line.submissions.1, Ordering::Relaxed);
         }
-    }
+        line.given
+    };
     sender.more.notify_one();
+    ticket
 }
 
 /// Returns when every send given to the sending thread is on the queue.
@@ -12720,6 +12764,8 @@ impl Host {
         let state = D3D12_RESOURCE_STATES(state_u32 as i32);
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
+            // (`present_beside`: the Present before this one has been called.)
+            send_done(PRESENT_TICKET.load(Ordering::Acquire));
             let index = p.swap_chain.GetCurrentBackBufferIndex();
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
@@ -12910,7 +12956,12 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            send_flush(Flush::Present);
+            // (`present_beside`: the call is the sending thread's, in the
+            // line's order, and nothing is waited for here.)
+            let beside = present_beside() && !crate::streamline::framegen_live();
+            if !beside {
+                send_flush(Flush::Present);
+            }
             // Frame generation: the frame's markers, constants and tags.
             let presenting = crate::streamline::present_begins(
                 frame,
@@ -12920,9 +12971,25 @@ impl Host {
                     size: [width, height],
                 },
             );
-            let called = crate::streamline::present_called(&presenting);
-            let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
-            crate::streamline::present_returned(called);
+            let status = if beside && presenting.is_none() {
+                let chain = p.swap_chain.clone();
+                let ticket = send_ticket(Box::new(move || {
+                    let status = chain.Present(0, DXGI_PRESENT(0));
+                    PRESENT_STATUS.store(status.0, Ordering::Relaxed);
+                }));
+                PRESENT_TICKET.store(ticket, Ordering::Release);
+                // (What the Present before it returned: this one's comes
+                // with the next.)
+                windows::core::HRESULT(PRESENT_STATUS.load(Ordering::Relaxed))
+            } else {
+                if beside {
+                    send_flush(Flush::Present);
+                }
+                let called = crate::streamline::present_called(&presenting);
+                let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                crate::streamline::present_returned(called);
+                status
+            };
             crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
@@ -12943,6 +13010,7 @@ impl Host {
     /// afterwards).
     pub(crate) fn drop_presenter(&self) {
         settle_now(WHY_SYNC);
+        send_done(PRESENT_TICKET.load(Ordering::Acquire));
         *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
