@@ -7298,6 +7298,9 @@ fn exact_shard(address: u64, len: u64) -> usize {
 /// The copies of one view stay one: while the switch changes with the title
 /// running (`crate::ab`) a view is looked for in the other map too before a
 /// copy is made for it, and each map is pruned while it is the one in use.
+///
+/// Measured: frame -0.31 +-0.20 ms in one run (ab_g56), +0.14 +-0.28 in the
+/// next (ab_g58). Off until a run says which.
 fn exact_sharded() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(bit) = exact_shards_bit() {

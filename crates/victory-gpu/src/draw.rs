@@ -533,6 +533,8 @@ impl Drop for State {
 /// 1.0 ms growing its lists and 2.0 ms in the allocator under it (some of
 /// that for other things it allocates). What a recording begins with is
 /// empty either way; only the room differs.
+///
+/// Measured: frame +0.10 +-0.23 ms (A/B run ab_g57). Off.
 fn state_pool() -> bool {
     #[cfg(feature = "diagnostics")]
     {
@@ -5180,6 +5182,8 @@ fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
 /// that one and the list's state (each list's, which nothing else holds while
 /// it records): with threads that get a processor half the time they want
 /// one, a lock whose holder is put aside is waited for by the others.
+///
+/// Measured: frame -0.05 +-0.20 ms (A/B run ab_g56). Off.
 fn signature_quick() -> bool {
     #[cfg(feature = "diagnostics")]
     {
@@ -5557,8 +5561,8 @@ fn constant_slot(
 
 /// What a table made afresh does with the slots of its constant buffers when
 /// the shader reads those through slots of their own
-/// (`VICTORY_TABLE_CBV_SKIP`; with `VICTORY_TABLE_CBV_APART=1`): `0` or
-/// unset, they are made as before (their bytes copied at submission); `1`,
+/// (`VICTORY_TABLE_CBV_SKIP`; with `VICTORY_TABLE_CBV_APART=1`): `0`, they
+/// are made as before (their bytes copied at submission); `1` or unset,
 /// they are made null; `count`, made as before, and counted on the "tables
 /// made afresh" line as those that would be left out; `poison`, made to show
 /// a constant buffer of NaNs (a check: any shader that did read one would
@@ -5580,6 +5584,12 @@ fn constant_slot(
 /// may, and then it is not `TableGroup::apart`): the table read in place has
 /// its constant buffers' slots left as the title has them already, never
 /// brought up to date for a draw, and draws right.
+///
+/// Measured at the boat: frame -0.39 +-0.20 ms and -0.41 +-0.28 (A/B runs
+/// ab_g56 and ab_g58; the means -0.40 and -0.52), the thread that prepares
+/// submissions working 1.1 ms a frame less. With `poison` through a whole run
+/// with captures (ab_g57): the boat's frames as they are, no white ones; the
+/// dark ones only the fades between the opening cutscene's shots.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CbvSkip {
     Off,
@@ -5591,10 +5601,10 @@ enum CbvSkip {
 fn cbv_skip() -> CbvSkip {
     static MODE: std::sync::OnceLock<CbvSkip> = std::sync::OnceLock::new();
     let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_TABLE_CBV_SKIP").as_deref().map(str::trim) {
-        Ok("1") => CbvSkip::On,
+        Ok("0") => CbvSkip::Off,
         Ok("count") => CbvSkip::Count,
         Ok("poison") => CbvSkip::Poison,
-        _ => CbvSkip::Off,
+        _ => CbvSkip::On,
     });
     // (Asked for every table made afresh: the switch's number is looked up
     // once, as `crate::ab::pick` would each time.)
