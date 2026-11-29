@@ -268,6 +268,24 @@ pub(crate) struct Recording {
     hurried: AtomicBool,
 }
 
+/// Since the start: recordings that took no list of ours, being empty
+/// ([`empty_takes_none`]).
+pub(crate) static EMPTY: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a recording that is a reset and a close, nothing between, takes
+/// no list of ours (`VICTORY_EMPTY_NO_LIST=0`: one, as before).
+///
+/// The title makes some 800 lists at its start and closes each: every one
+/// of them had a list of ours translated into, a host list and the driver's
+/// allocator with it, kept until the title uses that list again. Some 2,050
+/// host lists were alive at the title's boat mission, and the process's
+/// private memory grew by gigabytes while they were made (the memory lines
+/// of runs ab_g1 to ab_g23).
+fn empty_takes_none() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EMPTY_NO_LIST").is_none_or(|v| v != "0"))
+}
+
 /// Whether a recording was ever hurried (then the threads look through
 /// what is ready for a hurried one first).
 static EVER_HURRIED: AtomicBool = AtomicBool::new(false);
@@ -401,6 +419,7 @@ impl Recording {
             // part's end.
             let (chunk, back, state) = {
                 let mut inner = held(&self.inner);
+                let only = inner.parts.len() == 1;
                 let p = &mut inner.parts[part];
                 let chunk = p.chunks.pop_front();
                 if chunk.is_none() && !(p.sealed && !p.closed && p.back != 0) {
@@ -408,6 +427,26 @@ impl Recording {
                     if inner.waiting_for_back {
                         self.moved.notify_all();
                     }
+                    return;
+                }
+                // A list the title reset and closed with nothing between
+                // takes no list of ours (`empty_takes_none`): it is done.
+                if only
+                    && p.back == 0
+                    && p.sealed
+                    && p.chunks.is_empty()
+                    && chunk.as_deref().is_some_and(|c| c.len() == 3 && c[0] == RESET | 1 << 16 && c[2] == CLOSE)
+                    && empty_takes_none()
+                {
+                    p.closed = true;
+                    p.scheduled = false;
+                    EMPTY.fetch_add(1, Relaxed);
+                    self.done.store(true, Release);
+                    self.moved.notify_all();
+                    drop(inner);
+                    give_back(chunk.into_iter().collect());
+                    STATS[2].fetch_add(1, Relaxed);
+                    crate::queue::line_moved();
                     return;
                 }
                 if p.back == 0 {

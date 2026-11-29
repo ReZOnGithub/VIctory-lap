@@ -1375,6 +1375,10 @@ pub(crate) fn log(frames: f64) {
     if let Some(line) = crate::host::fronts_line() {
         tracing::info!("{line}");
     }
+    tracing::info!(
+        "recordings that were a reset and a close and took no list of ours (VICTORY_EMPTY_NO_LIST), since the start: {}",
+        crate::list::thin::EMPTY.load(std::sync::atomic::Ordering::Relaxed)
+    );
     if let Some(line) = crate::host::send_beside_line() {
         tracing::info!("{line}");
     }
