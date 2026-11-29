@@ -10,6 +10,12 @@ use crate::resource::PAGEABLE_IIDS;
 #[cfg(windows)]
 mod behind;
 
+/// Whether the thread that prepares submissions stands now with entries in
+/// its line (`behind::STANDS`), for `crate::list::thin`.
+pub(crate) fn line_stands() -> bool {
+    behind::STANDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
         0x0ec870a6,

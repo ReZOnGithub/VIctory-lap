@@ -223,6 +223,15 @@ fn split() -> usize {
     // Once the thread that prepares submissions was quick, what it stood
     // for was lists of some 1,500 calls a part still being translated, 5 to
     // 8 ms each, after the title had submitted them: timeline n11.)
+    // While the thread that prepares submissions stands, what the title
+    // records is most likely what it stands for: in parts of 3 streams,
+    // which are translated sooner (`VICTORY_SPLIT_STANDING=1`; off: 6 as at
+    // all other times; A/B-able). Parts of 3 at all times cost more than
+    // they gave (A/B run ab_g27), though that thread stood half as long;
+    // only while it stands: +0.12 +-0.14 ms (ab_g30), nothing either way.
+    if crate::queue::line_stands() && split_standing() {
+        return 3;
+    }
     #[cfg(feature = "diagnostics")]
     if crate::ab::pick("VICTORY_THIN_SPLIT_FINER") == Some(true) {
         return 2;
@@ -241,6 +250,16 @@ fn split() -> usize {
         Some(n) => n,
         None => 0,
     })
+}
+
+/// See [`split`].
+fn split_standing() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SPLIT_STANDING") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPLIT_STANDING").is_some_and(|v| v == "1"))
 }
 
 /// Whether a recording may come to have parts ([`split`]): the title's

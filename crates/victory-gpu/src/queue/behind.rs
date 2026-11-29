@@ -306,6 +306,9 @@ impl<W: Work> Lane<W> {
                         // What it stands at is a list not translated yet, or
                         // a value that one of them writes: those in the line
                         // go first (once for what the line holds now).
+                        if !STANDS.load(Relaxed) {
+                            STANDS.store(true, Relaxed);
+                        }
                         if hurried_at != state.asked && crate::list::thin::hurry_on() {
                             hurried_at = state.asked;
                             state.items.iter().for_each(|e| e.what.hurry());
@@ -353,6 +356,9 @@ impl<W: Work> Lane<W> {
             };
             let ran = self.look(limit);
             if ran {
+                if STANDS.load(Relaxed) {
+                    STANDS.store(false, Relaxed);
+                }
                 standing = None;
             } else if woken
                 && stand_respin()
@@ -577,6 +583,10 @@ pub(crate) static LISTS_STOOD: [std::sync::atomic::AtomicU64; 4] = [const { std:
 /// How long the line's thread looks again awake when it stands at
 /// something (`VICTORY_STAND_SPIN_US`, 3000 unless set; 0: a look every
 /// millisecond, as before).
+/// Whether the line's thread stands now with entries in the line (for
+/// `crate::list::thin`, whose recordings then come in finer parts).
+pub(crate) static STANDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Whether the line's thread wakes those that wait for the line to have
 /// moved only when it has (`VICTORY_STAND_QUIET=0`: after every look, as
 /// before; A/B-able).
