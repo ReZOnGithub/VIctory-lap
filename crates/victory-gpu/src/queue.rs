@@ -1157,6 +1157,7 @@ fn frame_ends() {
     }
     crate::cores::settle_switched();
     crate::cores::process_class();
+    crate::cores::burn();
     if let Some(on) = crate::ab::pick("VICTORY_CACHE_CORES") {
         static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if WAS.swap(on, std::sync::atomic::Ordering::Relaxed) != on {

@@ -400,6 +400,67 @@ pub(crate) fn process_class() {
 #[cfg(feature = "diagnostics")]
 static SWITCHED: std::sync::Mutex<Vec<(usize, &'static str)>> = std::sync::Mutex::new(Vec::new());
 
+/// Diagnostics: threads that use processors for nothing while `VICTORY_BURN`
+/// is on in an A/B run (`VICTORY_AB=<s>,VICTORY_BURN`), to measure what the
+/// frame costs per millisecond of processor time taken from everything
+/// else: `VICTORY_BURN_THREADS` of them (4), each awake `VICTORY_BURN_ON_MS`
+/// (20) and asleep `VICTORY_BURN_OFF_MS` (16) in turn, at the priority the
+/// threads that translate lists have. What they really used is said every
+/// few seconds, in milliseconds of processor a second.
+///
+/// The threads that translate the title's lists use some 130 ms of
+/// processor a frame at the boat mission and get one about half the time
+/// they want (profile n8). What a cut of theirs would give the frame is
+/// what an equal load added takes from it, turned round.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn burn() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::{Duration, Instant};
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    static USED_NS: AtomicU64 = AtomicU64::new(0);
+    if crate::ab::bit("VICTORY_BURN").is_none() {
+        return;
+    }
+    STARTED.call_once(|| {
+        let number = |name: &str, default: u64| std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
+        let threads = number("VICTORY_BURN_THREADS", 4).min(16);
+        let on = Duration::from_millis(number("VICTORY_BURN_ON_MS", 20).clamp(1, 1000));
+        let off = Duration::from_millis(number("VICTORY_BURN_OFF_MS", 16).min(1000));
+        for i in 0..threads {
+            let _ = std::thread::Builder::new().name(format!("victory-burn-{i}")).spawn(move || {
+                let mut said = Instant::now();
+                loop {
+                    if crate::ab::pick("VICTORY_BURN") != Some(true) {
+                        std::thread::sleep(Duration::from_millis(20));
+                        said = Instant::now();
+                        if i == 0 {
+                            USED_NS.store(0, Relaxed);
+                        }
+                        continue;
+                    }
+                    let began = Instant::now();
+                    while began.elapsed() < on {
+                        for _ in 0..256 {
+                            std::hint::spin_loop();
+                        }
+                    }
+                    USED_NS.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+                    std::thread::sleep(off);
+                    if i == 0 && said.elapsed() >= Duration::from_secs(3) {
+                        let used = USED_NS.swap(0, Relaxed) as f64 / 1e6;
+                        tracing::info!(
+                            ms_a_second = used / said.elapsed().as_secs_f64(),
+                            threads,
+                            "processor time the burning threads were awake for (VICTORY_BURN; an upper bound of what they used)"
+                        );
+                        said = Instant::now();
+                    }
+                }
+            });
+        }
+    });
+}
+
 /// Diagnostics: the priorities of [`SWITCHED`] as their switches are now;
 /// called at each frame's end (a comparison and no more while none changed).
 #[cfg(feature = "diagnostics")]
