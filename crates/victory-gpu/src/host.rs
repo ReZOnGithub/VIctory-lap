@@ -4611,6 +4611,18 @@ fn joins_asked() -> (usize, usize) {
     if *MORE.get_or_init(|| std::env::var_os("VICTORY_JOIN_MORE").is_some_and(|v| v == "1")) {
         return (parts * 2, lists * 2);
     }
+    // (Fewer in an A/B run's phases that name these: a half and a quarter
+    // of the parts. Submissions wait 7 ms on average behind the card's
+    // earlier work, and the card then has none while the next ones are
+    // prepared together: timeline n11.)
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_JOIN_QUARTER") == Some(true) {
+        return ((parts / 4).max(1), lists);
+    }
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_JOIN_HALF") == Some(true) {
+        return ((parts / 2).max(1), lists);
+    }
     (parts, lists)
 }
 
