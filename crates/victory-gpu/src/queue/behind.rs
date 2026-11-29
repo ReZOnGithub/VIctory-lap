@@ -338,7 +338,8 @@ impl<W: Work> Lane<W> {
                 }
                 (state.asked, state.next)
             };
-            if self.look(limit) {
+            let ran = self.look(limit);
+            if ran {
                 standing = None;
             } else if woken
                 && stand_respin()
@@ -350,9 +351,15 @@ impl<W: Work> Lane<W> {
                 *since = Instant::now().checked_sub(stand_spin().saturating_sub(Duration::from_millis(1))).unwrap_or(*since);
             }
             let mut state = self.lock();
+            let was = state.served;
             state.served = state.served.max(asked);
+            let told = ran || state.served != was;
             drop(state);
-            self.moved.notify_all();
+            // (What waits on `moved` waits for an entry to have run, which
+            // `step` tells itself, or for `served` to have moved.)
+            if told || !stand_quiet() {
+                self.moved.notify_all();
+            }
         }
     }
 
@@ -557,6 +564,23 @@ pub(crate) static LISTS_STOOD: [std::sync::atomic::AtomicU64; 4] = [const { std:
 /// How long the line's thread looks again awake when it stands at
 /// something (`VICTORY_STAND_SPIN_US`, 3000 unless set; 0: a look every
 /// millisecond, as before).
+/// Whether the line's thread wakes those that wait for the line to have
+/// moved only when it has (`VICTORY_STAND_QUIET=0`: after every look, as
+/// before; A/B-able).
+///
+/// Standing at a value the title has yet to write it looks again at once,
+/// awake, for some milliseconds ([`stand_spin`]): tens of thousands of looks
+/// a second, each of which woke every thread of the title waiting at a
+/// present, for room in the line or for a drain, to find nothing changed.
+fn stand_quiet() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_STAND_QUIET") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STAND_QUIET").is_none_or(|v| v != "0"))
+}
+
 /// Whether the line's thread, asleep at what it stands at and woken by a
 /// call of ours that did not move it, looks awake again for a millisecond
 /// before it sleeps (`VICTORY_STAND_RESPIN=1`; off by default: it made the
