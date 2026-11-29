@@ -5876,7 +5876,7 @@ impl Shadow {
         if LOOSE.read().unwrap_or_else(|e| e.into_inner()).values().any(|s| over(s)) {
             kinds |= 2;
         }
-        if EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.values().any(|(s, _)| over(s)) {
+        if exact_any(|s| over(s)) {
             kinds |= 4;
         }
         kinds
@@ -7195,7 +7195,8 @@ fn exact_quick() -> bool {
 static EXACT_CHANGED: AtomicU64 = AtomicU64::new(1);
 
 /// A view's start and bytes, the count of [`EXACT_CHANGED`] its copy was
-/// given at, and the copy.
+/// given at (or, of a copy of one of [`EXACT_SHARDS`], its shard's count,
+/// [`exact_stamp`]), and the copy.
 type ExactSeen = (u64, u64, u64, std::sync::Weak<Shadow>);
 
 thread_local! {
@@ -7203,18 +7204,30 @@ thread_local! {
     static EXACT_SEEN: std::cell::RefCell<Vec<ExactSeen>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// The count of the map `which` names (0: [`EXACT`]; `n`: shard `n - 1` of
+/// [`EXACT_SHARDS`]): [`EXACT_CHANGED`], or the shard's count with its
+/// number above bit 48, so that no count of one map is ever one of another's.
+fn exact_stamp(which: usize) -> u64 {
+    match which.checked_sub(1) {
+        None => EXACT_CHANGED.load(Ordering::SeqCst),
+        Some(shard) => (which as u64) << 48 | EXACT_SHARD_CHANGED[shard % SHARDS].load(Ordering::SeqCst),
+    }
+}
+
 /// What this thread was given for the view before, if the map lost nothing
 /// since: the hold is taken first and the count read again after, as
 /// [`found`] does (whoever takes copies out raises the count first, and
-/// then finds this hold).
+/// then finds this hold). The map is the one the copy came from (its count
+/// says which).
 fn exact_seen(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    let changed = EXACT_CHANGED.load(Ordering::SeqCst);
-    let shadow = EXACT_SEEN.with_borrow(|seen| {
+    let (which, changed, shadow) = EXACT_SEEN.with_borrow(|seen| {
         let (a, l, at, shadow) = seen.get(found_at(address, len))?;
-        ((*a, *l, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
+        let which = (*at >> 48) as usize;
+        let changed = exact_stamp(which);
+        ((*a, *l, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten().map(|s| (which, changed, s))
     })?;
     std::sync::atomic::fence(Ordering::SeqCst);
-    if EXACT_CHANGED.load(Ordering::SeqCst) != changed {
+    if exact_stamp(which) != changed {
         return None;
     }
     let now = crate::host::moment();
@@ -7224,18 +7237,110 @@ fn exact_seen(address: u64, len: u64) -> Option<Arc<Shadow>> {
     Some(shadow)
 }
 
-/// Remembers a copy [`exact`] gives, under the map's lock.
-fn exact_remember(address: u64, len: u64, shadow: &Arc<Shadow>) {
+/// Remembers a copy [`exact`] gives, under the lock of the map `which`
+/// names ([`exact_stamp`]).
+fn exact_remember(address: u64, len: u64, shadow: &Arc<Shadow>, which: usize) {
     if !exact_quick() {
         return;
     }
-    let changed = EXACT_CHANGED.load(Ordering::SeqCst);
+    let changed = exact_stamp(which);
     EXACT_SEEN.with_borrow_mut(|seen| {
         if seen.is_empty() {
             seen.resize_with(FOUND_MOST, || (0, 0, 0, std::sync::Weak::new()));
         }
         seen[found_at(address, len)] = (address, len, changed, Arc::downgrade(shadow));
     });
+}
+
+/// The shards of [`EXACT`] (`VICTORY_EXACT_SHARDS=1`).
+const SHARDS: usize = 16;
+
+/// [`EXACT`] cut by (start, bytes) into [`SHARDS`] maps, each with its own
+/// lock, askings, count of losses ([`EXACT_SHARD_CHANGED`]) and size at which
+/// idle copies are looked for ([`EXACT_SHARD_PRUNE_AT`]).
+#[allow(clippy::type_complexity)]
+static EXACT_SHARDS: [Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)>; SHARDS] =
+    [const { Mutex::new((0, BTreeMap::new())) }; SHARDS];
+
+/// As [`EXACT_CHANGED`], a shard's (see [`exact_stamp`]).
+static EXACT_SHARD_CHANGED: [AtomicU64; SHARDS] = [const { AtomicU64::new(1) }; SHARDS];
+
+/// As the size [`exact`] looks for idle copies at, a shard's.
+static EXACT_SHARD_PRUNE_AT: [std::sync::atomic::AtomicUsize; SHARDS] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; SHARDS];
+
+/// Whether a shard was ever given a copy (the others' walks over the
+/// copies look at the shards then).
+static EXACT_SHARDS_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The shard of [`EXACT_SHARDS`] that holds the copy of `[address, address +
+/// len)`.
+fn exact_shard(address: u64, len: u64) -> usize {
+    let h = (address ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (h >> 60) as usize % SHARDS
+}
+
+/// Whether [`exact`] keeps its copies in [`EXACT_SHARDS`] and makes a new
+/// copy's [`Shadow`] before it takes the lock (`VICTORY_EXACT_SHARDS=1`; off:
+/// one map, as before; A/B-able).
+///
+/// Its one lock was the translating threads' longest lock wait: 5.65 ms a
+/// frame in profile n8 and 4.88 in p16 (the boat), against well under a
+/// millisecond of their time inside it.
+/// Some 1,450 views a frame ask, 420 of them new, two locks each, and every
+/// so many frames the copies (about 7,000) are all looked at under it for
+/// those that went idle, two calls into the driver each; a thread that is put
+/// aside while it holds the lock, as those threads are half the time they
+/// want a processor, makes all the others wait. In shards a view waits only
+/// for those of its own shard, and a shard's look for idle copies goes over
+/// a sixteenth of them.
+///
+/// The copies of one view stay one: while the switch changes with the title
+/// running (`crate::ab`) a view is looked for in the other map too before a
+/// copy is made for it, and each map is pruned while it is the one in use.
+fn exact_sharded() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(bit) = exact_shards_bit() {
+        return crate::ab::on(bit);
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_SHARDS").is_some_and(|v| v == "1"))
+}
+
+/// The number of `VICTORY_EXACT_SHARDS` among the switches that change while
+/// the title runs, if it is one (`crate::ab`), looked up once.
+#[cfg(feature = "diagnostics")]
+fn exact_shards_bit() -> Option<u32> {
+    static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *BIT.get_or_init(|| crate::ab::bit("VICTORY_EXACT_SHARDS"))
+}
+
+/// Whether [`exact_sharded`] may change while the title runs.
+fn exact_shards_change() -> bool {
+    #[cfg(feature = "diagnostics")]
+    return exact_shards_bit().is_some();
+    #[cfg(not(feature = "diagnostics"))]
+    false
+}
+
+/// Calls `f` with every copy of views' own bytes kept now, in [`EXACT`] and
+/// (if they were ever used) in [`EXACT_SHARDS`], each map under its lock;
+/// stops at the first `true`.
+fn exact_any(mut f: impl FnMut(&Arc<Shadow>) -> bool) -> bool {
+    if EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.values().any(|(s, _)| f(s)) {
+        return true;
+    }
+    EXACT_SHARDS_USED.load(Ordering::Acquire)
+        && EXACT_SHARDS.iter().any(|m| m.lock().unwrap_or_else(|e| e.into_inner()).1.values().any(|(s, _)| f(s)))
+}
+
+/// The copies of views' own bytes kept now, in all maps.
+fn exact_kept() -> usize {
+    let mut kept = EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.len();
+    if EXACT_SHARDS_USED.load(Ordering::Acquire) {
+        kept += EXACT_SHARDS.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).1.len()).sum::<usize>();
+    }
+    kept
 }
 
 /// A copy of the title memory `[address, address + len)` that starts at
@@ -7275,20 +7380,32 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     /// gone through whole at every new view (profile bp2 / timeline bt2 on an
     /// RTX 5070: the recording threads stood 70-84 ms at a time on this lock).
     static PRUNE_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(MANY);
+    // Where the copy is kept ([`exact_sharded`]): the map, its number for
+    // [`exact_stamp`], the size idle copies are looked for at and its count
+    // of losses; and, in a shard, the copies kept before the idle ones are
+    // looked for and the askings an idle one stays for, a sixteenth of the
+    // whole map's (its askings go a sixteenth as fast).
+    let sharded = exact_sharded();
+    let shard = exact_shard(address, len);
+    let (map, which, prune_at, changed, many, lately) = if sharded {
+        (&EXACT_SHARDS[shard], shard + 1, &EXACT_SHARD_PRUNE_AT[shard], &EXACT_SHARD_CHANGED[shard], MANY / SHARDS, LATELY / SHARDS as u64)
+    } else {
+        (&EXACT, 0, &PRUNE_AT, &EXACT_CHANGED, MANY, LATELY)
+    };
     {
-        let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
         let (tick, map) = &mut *guard;
         *tick += 1;
         let now = *tick;
         if let Some((shadow, used)) = map.get_mut(&(address, len)) {
             *used = now;
             shadow.used.store(crate::host::moment(), Ordering::Relaxed);
-            exact_remember(address, len, shadow);
+            exact_remember(address, len, shadow, which);
             return Some(shadow.clone());
         }
-        if map.len() >= PRUNE_AT.load(Ordering::Relaxed) {
+        if map.len() >= prune_at.load(Ordering::Relaxed).max(many) {
             // (What threads remember is of before: [`exact_seen`].)
-            EXACT_CHANGED.fetch_add(1, Ordering::SeqCst);
+            changed.fetch_add(1, Ordering::SeqCst);
             std::sync::atomic::fence(Ordering::SeqCst);
             // Held by the map alone (no list), its buffer by the copy alone (no
             // slot shows it), and not asked for lately.
@@ -7298,12 +7415,12 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
             let idle: Vec<(u64, u64)> = map
                 .iter()
                 .filter(|(_, (shadow, used))| {
-                    !(Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now)
+                    !(Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + lately > now)
                 })
                 .map(|(k, _)| *k)
                 .collect();
             let gone: Vec<_> = idle.iter().filter_map(|k| map.remove(k)).collect();
-            PRUNE_AT.store((map.len() * 2).max(MANY), Ordering::Relaxed);
+            prune_at.store((map.len() * 2).max(many), Ordering::Relaxed);
             drop(guard);
             // Their buffers are kept for the next views ([`EXACT_POOL`]):
             // nothing else names them (the look above).
@@ -7319,6 +7436,21 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
                 }
             }
             crate::host::drop_later_any(Box::new(gone));
+        }
+    }
+    // While the switch changes with the title running: the copy the other
+    // map has for the view, if it has one (a view keeps one copy).
+    if exact_shards_change() {
+        let (other, other_which) = if sharded { (&EXACT, 0) } else { (&EXACT_SHARDS[shard], shard + 1) };
+        let mut guard = other.lock().unwrap_or_else(|e| e.into_inner());
+        let (tick, other) = &mut *guard;
+        *tick += 1;
+        let now = *tick;
+        if let Some((shadow, used)) = other.get_mut(&(address, len)) {
+            *used = now;
+            shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+            exact_remember(address, len, shadow, other_which);
+            return Some(shadow.clone());
         }
     }
     // The buffer made without the lock: a system call, which every other
@@ -7346,18 +7478,37 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+    // In shards, the copy itself is made without the lock as well (its page
+    // notes are allocated and zeroed): one another thread made meanwhile
+    // wins, and ours goes after the lock.
+    let mut parts = Some((buffer, data));
+    let made = if sharded {
+        parts.take().map(|(buffer, data)| Arc::new(Shadow::new(buffer, data, gpu, address, len)))
+    } else {
+        None
+    };
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     let (tick, map) = &mut *guard;
     let now = *tick;
     // Another thread made the same meanwhile: theirs, ours goes.
     if let Some((shadow, used)) = map.get_mut(&(address, len)) {
         *used = now;
-        exact_remember(address, len, shadow);
-        return Some(shadow.clone());
+        exact_remember(address, len, shadow, which);
+        let theirs = shadow.clone();
+        drop(guard);
+        drop(made);
+        return Some(theirs);
     }
-    let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
+    let shadow = match (made, parts) {
+        (Some(made), _) => made,
+        (None, Some((buffer, data))) => Arc::new(Shadow::new(buffer, data, gpu, address, len)),
+        (None, None) => return None,
+    };
     map.insert((address, len), (shadow.clone(), now));
-    exact_remember(address, len, &shadow);
+    if sharded && !EXACT_SHARDS_USED.load(Ordering::Relaxed) {
+        EXACT_SHARDS_USED.store(true, Ordering::Release);
+    }
+    exact_remember(address, len, &shadow, which);
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
     Some(shadow)
@@ -7375,7 +7526,7 @@ pub(crate) fn exact_line(frames: f64) {
     if asked == 0 {
         return;
     }
-    let kept = EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.len();
+    let kept = exact_kept();
     tracing::info!(
         "buffer views off their copy's elements (they were refused and read zeros; VICTORY_VIEW_BYTES=0 refuses them again): \
          {:.1} asked for per frame, {:.1} copies of their own bytes made per frame ({:.1} in a buffer used before), {kept} kept",
@@ -7383,6 +7534,28 @@ pub(crate) fn exact_line(frames: f64) {
         made as f64 / frames,
         pooled as f64 / frames
     );
+}
+
+#[cfg(test)]
+mod exact_shard_tests {
+    use super::{SHARDS, exact_shard, exact_stamp};
+
+    #[test]
+    fn the_counts_of_the_maps_never_meet_and_views_spread() {
+        let whole = exact_stamp(0);
+        assert_eq!(whole >> 48, 0);
+        for which in 1..=SHARDS {
+            let stamp = exact_stamp(which);
+            assert_eq!((stamp >> 48) as usize, which);
+            assert_ne!(stamp, whole);
+        }
+        // Views at ring positions: every shard gets a fair part of them.
+        let mut by_shard = [0usize; SHARDS];
+        for i in 0..4096u64 {
+            by_shard[exact_shard(0xd_0000_0000 + i * 0x140, 0x40 + (i % 7) * 16)] += 1;
+        }
+        assert!(by_shard.iter().all(|&n| n >= 4096 / SHARDS / 4), "{by_shard:?}");
+    }
 }
 
 #[cfg(test)]
