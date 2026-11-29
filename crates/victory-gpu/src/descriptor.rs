@@ -208,6 +208,13 @@ static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) = (std::s
 #[cfg(windows)]
 pub(crate) struct SyncedHeaps(Option<u64>);
 
+/// For a submission of lists of ours only, which index no heap of the
+/// title's: no round is asked for and none waited for.
+#[cfg(windows)]
+pub(crate) fn sync_heaps_unneeded() -> SyncedHeaps {
+    SyncedHeaps(None)
+}
+
 #[cfg(windows)]
 pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
     if !sync_aside() {
