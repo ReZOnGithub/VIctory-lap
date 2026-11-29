@@ -1162,7 +1162,9 @@ fn frame_ends() {
         }
     }
     {
-        let now = u8::from(crate::ab::pick("VICTORY_BOOST_NONE") == Some(true)) | u8::from(crate::ab::pick("VICTORY_BOOST_LISTS") == Some(true)) << 1;
+        let now = u8::from(crate::ab::pick("VICTORY_BOOST_NONE") == Some(true))
+            | u8::from(crate::ab::pick("VICTORY_BOOST_LISTS") == Some(true)) << 1
+            | u8::from(crate::ab::pick("VICTORY_BOOST_TWO") == Some(true)) << 2;
         static WAS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
         if WAS.swap(now, std::sync::atomic::Ordering::Relaxed) != now {
             crate::cores::settle_boost();

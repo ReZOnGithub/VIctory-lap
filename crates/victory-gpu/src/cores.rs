@@ -755,7 +755,9 @@ static BOOSTED: std::sync::Mutex<Vec<(usize, u32, u32)>> = std::sync::Mutex::new
 /// them from the start) or `VICTORY_BOOST_NONE` (none of ours above normal).
 #[cfg(feature = "diagnostics")]
 fn boost_changes() -> bool {
-    crate::ab::bit("VICTORY_BOOST_LISTS").is_some() || crate::ab::bit("VICTORY_BOOST_NONE").is_some()
+    crate::ab::bit("VICTORY_BOOST_LISTS").is_some()
+        || crate::ab::bit("VICTORY_BOOST_NONE").is_some()
+        || crate::ab::bit("VICTORY_BOOST_TWO").is_some()
 }
 
 /// Diagnostics: the priorities of our threads as the two switches of
@@ -768,6 +770,10 @@ pub(crate) fn settle_boost() {
     }
     let none = crate::ab::pick("VICTORY_BOOST_NONE") == Some(true);
     let lists = crate::ab::pick("VICTORY_BOOST_LISTS") == Some(true);
+    // (`VICTORY_BOOST_TWO`: the threads a frame waits for one by one at
+    // "highest", above the title's, which are at "above normal" at most:
+    // `title_priorities`.)
+    let two = crate::ab::pick("VICTORY_BOOST_TWO") == Some(true);
     let threads = BOOSTED.lock().unwrap_or_else(|e| e.into_inner());
     for &(thread, from, upto) in threads.iter() {
         let upto = if none {
@@ -777,8 +783,12 @@ pub(crate) fn settle_boost() {
         } else {
             upto
         };
+        let priority = match from <= upto {
+            true if two && from == 1 => 2,
+            above => i32::from(above),
+        };
         // SAFETY: a handle kept open.
-        unsafe { SetThreadPriority(thread as _, i32::from(from <= upto)) };
+        unsafe { SetThreadPriority(thread as _, priority) };
     }
     tracing::info!(none, lists, threads = threads.len(), "our threads' priorities (VICTORY_BOOST_NONE, VICTORY_BOOST_LISTS)");
 }

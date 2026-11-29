@@ -614,7 +614,9 @@ fn start() {
                         // an A/B run's phases that name `VICTORY_THIN_EIGHT`,
                         // to compare eight with more in one run.)
                         #[cfg(feature = "diagnostics")]
-                        if i >= 8 && crate::ab::pick("VICTORY_THIN_EIGHT") == Some(true) {
+                        if (i >= 8 && crate::ab::pick("VICTORY_THIN_EIGHT") == Some(true))
+                            || (i >= 6 && crate::ab::pick("VICTORY_THIN_SIX") == Some(true))
+                        {
                             // (Asleep, not waiting: a wake meant for a
                             // thread that works must not come here.)
                             drop(ready);

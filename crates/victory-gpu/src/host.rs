@@ -685,6 +685,11 @@ pub(crate) fn trail(what: impl FnOnce() -> String) {
 /// it wrote), the lists of that submission, and since when ([`now_us`]).
 static SUBMITTING: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Whether the submitting thread is preparing a submission now.
+pub(crate) fn preparing() -> bool {
+    SUBMITTING[0].load(Ordering::Relaxed) == 1
+}
+
 fn submitting(phase: u64, lists: usize) {
     SUBMITTING[1].store(lists as u64, Ordering::Relaxed);
     SUBMITTING[2].store(now_us(), Ordering::Relaxed);

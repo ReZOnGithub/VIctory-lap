@@ -263,6 +263,17 @@ impl Pool {
                 if matches!(name, "victory-views" | "victory-records") {
                     crate::cores::boost_by("VICTORY_HURRY");
                 }
+                // The threads the one that prepares submissions shares the
+                // title's bytes under flights' writes and the steps' slots
+                // with, likewise (`VICTORY_BOOST_UNDER=0`: not; A/B-able): it
+                // stood 0.95 ms a frame for them at the boat mission, 1.2 of
+                // the 2.3 ms the slots took in a submission the card had
+                // nothing to run during (timeline g37), they at normal
+                // priority behind the title's threads. Measured: frame
+                // -0.33 +-0.16 ms and -0.21 +-0.12 (A/B runs ab_g46, ab_g47).
+                if name == "victory-under" {
+                    crate::cores::boost_by("VICTORY_BOOST_UNDER");
+                }
                 pool.help()
             });
         }

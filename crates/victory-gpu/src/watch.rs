@@ -1746,6 +1746,27 @@ fn note_hot(written: &[(usize, u16)]) {
     });
 }
 
+/// Whether the thread that asks early leaves a round out while a
+/// submission is being prepared (`VICTORY_EARLY_YIELD=0`: it asks every
+/// round, as before; A/B-able).
+///
+/// What it asks about it holds ([`Asking::hold`]), and a refresh of the
+/// submission's that asks about a page of the same pieces waits for it: in
+/// timeline g37 the thread that prepares submissions stood 0.9 ms a frame at
+/// that, in the refreshes of the two or three submissions a frame the card
+/// has nothing to run during (0.5 and 0.2 ms in one piece of 0.8).
+///
+/// Measured: frame -0.44 +-0.16 ms and -0.24 +-0.12 (A/B runs ab_g46 and
+/// ab_g47; the means -0.29 and -0.36).
+fn early_yields() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_EARLY_YIELD") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_YIELD").is_none_or(|v| v != "0"))
+}
+
 fn ask_early(every: std::time::Duration) {
     use std::sync::atomic::Ordering::Relaxed;
     // So many rounds without a submission's asking: wait for one.
@@ -1755,6 +1776,9 @@ fn ask_early(every: std::time::Duration) {
     let mut last = 0u64;
     loop {
         std::thread::sleep(every);
+        if early_yields() && crate::host::preparing() {
+            continue;
+        }
         let pieces: Vec<usize> = {
             let mut hot = HOT.lock().unwrap_or_else(|e| e.into_inner());
             let now = ASKED.load(Relaxed);
@@ -1790,6 +1814,9 @@ fn ask_early(every: std::time::Duration) {
                 let mut k = i + 1;
                 while k < pieces.len() && k - i < EARLY_RUN && pieces[k] == pieces[k - 1] + 1 {
                     k += 1;
+                }
+                if early_yields() && crate::host::preparing() {
+                    break;
                 }
                 let (first, last) = (pieces[i], pieces[k - 1] + 1);
                 asked += (k - i) as u64;
