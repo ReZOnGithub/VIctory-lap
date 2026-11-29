@@ -4532,7 +4532,10 @@ fn joins_asked() -> (usize, usize) {
     }
     // (Twice as many of both in an A/B run's phases that name
     // `VICTORY_JOIN_MORE`, or with `VICTORY_JOIN_MORE=1`: the caps ended a
-    // join some three times a frame at the title's boat mission, run ab_g22.)
+    // join some three times a frame at the title's boat mission, run ab_g22.
+    // Measured: the frame +0.59 +-0.46 ms with twice as many, that thread
+    // working 36.5 ms a frame against 39.3 (A/B run ab_g23, a busy PC): it
+    // prepares less often, and what it prepares reaches the card later. Off.)
     #[cfg(feature = "diagnostics")]
     if crate::ab::pick("VICTORY_JOIN_MORE") == Some(true) {
         return (parts * 2, lists * 2);
