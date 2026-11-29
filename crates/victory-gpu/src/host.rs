@@ -1417,6 +1417,10 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 /// store (`crate::texstore`) is still recorded here: the prefill sets how
 /// many levels the views made in the heap sync of this same submission show.
 fn prelude_beside() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SUBMIT_STAGES") {
+        return on && send_beside();
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| send_beside() && (submit_stages() || std::env::var_os("VICTORY_PRELUDE_BESIDE").is_some_and(|v| v == "1")))
 }
@@ -2569,8 +2573,8 @@ fn send_sync_beside() -> bool {
     })
 }
 
-/// Whether a submission is prepared in two stages (`VICTORY_SUBMIT_STAGES=1`;
-/// off): the submitting thread does what reads title memory or decides from
+/// Whether a submission is prepared in two stages (on; `VICTORY_SUBMIT_STAGES=0`:
+/// in one, as before): the submitting thread does what reads title memory or decides from
 /// it in the submission's order (the asking, the refreshes, the lists' steps,
 /// the title's bytes under flights' writes, the steps done on the card) and
 /// takes the bytes that go up ([`send::take`]); the sending thread turns what
@@ -2591,9 +2595,23 @@ fn send_sync_beside() -> bool {
 /// once the submission before has run and landed. Such a chain is as long
 /// with either thread doing the second stage; what this gains is the
 /// submissions that do not wait for the one before.
+///
+/// Measured again once those waits were short (the values' lists hurried,
+/// `crate::list::thin::hurry_on`; values of ours known ahead): A/B run ab_g24
+/// (resid sd 0.41 ms), frame median -0.46 +-0.15 ms, mean -0.54 +-0.15; the
+/// submitting thread worked 31.5 ms a frame against 33.4 and stood 1.08 at
+/// value waits against 0.21. Picture: run st3 with it on throughout, the
+/// boat's frames steady (brightness 119 to 126 over 243 frames, no spikes).
+/// On since.
 fn submit_stages() -> bool {
+    // (Diagnostics: on and off while the title runs, `crate::ab`, with the
+    // three switches it turns on.)
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SUBMIT_STAGES") {
+        return on && send_beside();
+    }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| send_beside() && std::env::var_os("VICTORY_SUBMIT_STAGES").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| send_beside() && std::env::var_os("VICTORY_SUBMIT_STAGES").is_none_or(|v| v != "0"))
 }
 
 /// With [`submit_stages`]: how many submissions' sends may wait in the
@@ -2602,6 +2620,11 @@ fn submit_stages() -> bool {
 /// unbounded: a second stage slower than the first then only grows it, and
 /// every flush ([`send_flush`]) and the present wait for all of it.
 fn stages_depth() -> u64 {
+    // (Twice as deep in an A/B run's phases that name `VICTORY_STAGES_DEEP`.)
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_STAGES_DEEP") == Some(true) {
+        return 8;
+    }
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("VICTORY_SUBMIT_STAGES_DEPTH").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(4).max(1)
@@ -2623,7 +2646,7 @@ fn stages_depth() -> u64 {
 /// still goes to the queue ahead of the lists it was made for.
 fn sync_record_beside() -> bool {
     #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_SYNC_RECORD_BESIDE") {
+    if let Some(on) = crate::ab::pick("VICTORY_SYNC_RECORD_BESIDE").or_else(|| crate::ab::pick("VICTORY_SUBMIT_STAGES")) {
         return on && send_sync_beside() && !upcheck::on();
     }
     static ON: OnceLock<bool> = OnceLock::new();
@@ -7793,13 +7816,18 @@ impl Host {
             };
             // (`list_fronts`: each list's refreshes per copy, found at its
             // close; `None` if one of the lists has none kept.)
+            // (With the check each copy is asked now, as the steps' way
+            // does; else what was found at the list's close stands: some
+            // 20,000 copies a frame not touched for it, 0.8 ms a frame of
+            // this thread, profile n10.)
+            let live = list_fronts() == Summary::Check;
             let by_fronts = || {
                 let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
                 for list in runs {
                     let deferred = list.deferred();
                     let fronts = deferred.fronts.as_ref()?;
-                    for ((_, shadow), (from, to)) in fronts.front.shadows.iter().zip(&fronts.asked) {
-                        if shadow.asked_ahead() {
+                    for (((_, shadow), (from, to)), watched) in fronts.front.shadows.iter().zip(&fronts.asked).zip(&fronts.watched) {
+                        if if live { shadow.asked_ahead() } else { *watched } {
                             let span = spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert((*from, *to));
                             *span = (span.0.min(*from), span.1.max(*to));
                         }
@@ -10613,6 +10641,11 @@ struct Fronts {
     /// The span of all the list's refreshes of each of `front.shadows`, in
     /// their order.
     asked: Vec<(usize, usize)>,
+    /// Whether each of them was one the write watch is asked about ahead
+    /// when the list was closed (`Shadow::asked_ahead`). (One that became
+    /// so since is asked about by its own refresh, as any copy not asked
+    /// about ahead is.)
+    watched: Vec<bool>,
 }
 
 /// A list's [`Fronts`], from its steps ([`list_front`], and the spans
@@ -10650,7 +10683,8 @@ fn fronts_of(steps: &[Step]) -> Fronts {
         _ => None,
     });
     let copies = fold_touches(touches);
-    Fronts { front: ListFront { copies, shadows, textures: staged }, asked }
+    let watched = shadows.iter().map(|(_, shadow)| shadow.asked_ahead()).collect();
+    Fronts { front: ListFront { copies, shadows, textures: staged }, asked, watched }
 }
 
 /// Whether the lists' [`Fronts`] are joined without a table of their copies
