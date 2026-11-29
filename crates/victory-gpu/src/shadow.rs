@@ -912,6 +912,49 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
     done
 }
 
+/// Copies of memory given to the kept threads and not waited for yet
+/// ([`copy_all_beside`]). Dropped, it waits.
+pub(crate) struct Beside(Option<Left>);
+
+impl Beside {
+    /// Returns when the copies are done; this thread runs what is left of
+    /// the queue meanwhile.
+    pub(crate) fn join(&self) {
+        if let Some(left) = &self.0 {
+            wide_help(workers(), left);
+        }
+    }
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        self.join();
+    }
+}
+
+/// Bytes from which [`copy_all_beside`] gives its copies to the kept
+/// threads: less is copied by the caller, sooner than a thread is woken.
+const BESIDE_LEAST: usize = 512 << 10;
+
+/// [`copy_all`], not waited for: the copies are done when what is returned
+/// has been joined (or dropped). Until then the caller keeps both sides of
+/// every copy as they are.
+pub(crate) fn copy_all_beside(copies: Vec<(usize, usize, usize)>) -> Beside {
+    let bytes: usize = copies.iter().map(|c| c.2).sum();
+    if bytes < BESIDE_LEAST {
+        for (src, dst, len) in copies {
+            // SAFETY: the caller's ranges.
+            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+        }
+        return Beside(None);
+    }
+    let jobs = copy_jobs(copies);
+    let workers = workers();
+    let _wide = crate::timeline::span("work given to threads, not waited for");
+    let others = jobs.len();
+    Beside(Some(wide_queue(workers, jobs, others)))
+}
+
 /// Copies of memory (from, to, bytes: apart), on several threads if they are
 /// many.
 pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {

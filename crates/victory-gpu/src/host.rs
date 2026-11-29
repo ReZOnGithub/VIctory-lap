@@ -5957,6 +5957,9 @@ impl Host {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
             let _recording = crate::timeline::span("copies in the card's memory: the list, given");
+            if let Some(own) = &own {
+                own.settle();
+            }
             let (memory, sends) = own.take().map(send::Own::record_parts).unzip();
             kept_sends = memory;
             let sides = dirty.iter().map(|(shadow, _)| shadow.card_sides().map(|(staging, before, _)| (staging.clone(), before))).collect();
@@ -5991,6 +5994,14 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    // (`send::take`'s long copies run beside this recording,
+                    // which names offsets; not where the bytes are read
+                    // while it goes on.)
+                    if let Some(own) = &own
+                        && (upcheck::on() || upq::on())
+                    {
+                        own.settle();
+                    }
                     if upcheck::on() {
                         looks = upcheck::record(self, list, &dirty);
                     }
@@ -6094,6 +6105,12 @@ impl Host {
                         for run in runs {
                             card_pass(list, &run, size as u32, 0, 0);
                         }
+                    }
+                    // The bytes the list sends are all there before it can
+                    // run (`send::take_beside`).
+                    if let Some(own) = &own {
+                        let _settling = crate::timeline::span("copies in the card's memory: taken, waited for");
+                        own.settle();
                     }
                     list.Close()?;
                     let list: ID3D12CommandList = list.cast()?;
@@ -10564,6 +10581,12 @@ fn list_fronts_kept() -> bool {
 /// Since the start: submissions whose [`Fronts`] gave other spans than their
 /// steps (`VICTORY_LIST_FRONTS=check`; must be 0), and those compared.
 static FRONTS_CHECK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// For the frame line, with `VICTORY_SEND_TAKE_BESIDE=check`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn send_beside_line() -> Option<String> {
+    send::beside_line()
+}
 
 /// For the frame line, with `VICTORY_LIST_FRONTS=check`.
 #[cfg(feature = "diagnostics")]
