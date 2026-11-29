@@ -114,6 +114,8 @@ mod texture;
 pub mod streamline;
 pub mod timeline;
 #[cfg(windows)]
+pub mod fencewait;
+#[cfg(windows)]
 pub mod titlewrite;
 #[cfg(windows)]
 mod upload;

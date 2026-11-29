@@ -922,6 +922,11 @@ impl Written {
         #[cfg(windows)]
         crate::watch::we_wrote(at as usize, bytes);
         // (A value, not a clock: known as ours where a wait asks, `value_is_ours`.)
+        // (A counter the title may wait for: its waits end now.)
+        #[cfg(windows)]
+        if let (Written::Value(_), 8) = (self, bytes) {
+            crate::fencewait::wrote(at as usize);
+        }
         #[cfg(windows)]
         if let Written::Value(_) = self {
             let mut ours = OURS.lock().unwrap_or_else(|e| e.into_inner());

@@ -79,6 +79,16 @@ impl HostPolicy {
             return None;
         }
         let address = imp::resolve(dll, symbol)?;
+        // `Sleep`: the title's waits for counters the card's work moves
+        // (`victory_gpu::fencewait`), with what a timeline wraps under it.
+        #[cfg(windows)]
+        if let ImportSymbol::Name { name, .. } = symbol
+            && name == "Sleep"
+        {
+            #[cfg(feature = "diagnostics")]
+            let address = victory_gpu::timeline::import(name, address);
+            return Some(victory_gpu::fencewait::sleep_import(address));
+        }
         // The title's copies of memory look where they write.
         #[cfg(windows)]
         if let ImportSymbol::Name { name, .. } = symbol {

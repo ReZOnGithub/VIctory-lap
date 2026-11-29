@@ -133,6 +133,9 @@ pub(crate) fn set(this: This, value: u64) {
     crate::timeline::told("a fence set", this as usize, value);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
+    // (The title may wait for the value where it lives: those waits end.)
+    #[cfg(windows)]
+    crate::fencewait::wrote((&raw const fence.value) as usize);
     waiters.retain(|&(wanted, event)| {
         let reached = wanted <= value;
         if reached {

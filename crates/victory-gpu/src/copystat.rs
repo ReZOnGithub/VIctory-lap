@@ -1388,6 +1388,9 @@ pub(crate) fn log(frames: f64) {
     if let Some(line) = crate::host::send_beside_line() {
         tracing::info!("{line}");
     }
+    if let Some(line) = crate::fencewait::line(frames) {
+        tracing::info!("{line}");
+    }
     let mb = |v: f64| v / 1e6;
     let ms = |v: f64| v / 1e3;
     tracing::info!(
