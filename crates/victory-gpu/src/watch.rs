@@ -5080,6 +5080,8 @@ pub(crate) fn install() {
             #[cfg(feature = "diagnostics")]
             let waited = _waited;
             if opened != 0 {
+                #[cfg(feature = "diagnostics")]
+                crate::cores::probe("VICTORY_PROBE_FAULT", 20);
                 // Renderer port #2's fallback says who wrote a block of the heap.
                 crate::port_descriptors::faulted(at, r.ExceptionAddress as usize);
                 #[cfg(feature = "diagnostics")]

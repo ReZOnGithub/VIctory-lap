@@ -246,6 +246,22 @@ pub(crate) fn keep_many_on_fast_cores(what: &str) {
     ask(what, 3);
 }
 
+/// Diagnostics: in an A/B run's phases that name `switch` the calling
+/// thread stays `us` microseconds longer where it is (awake). What that adds
+/// to the frame says whether the place is on the frame's path, before
+/// anything is built to make it shorter.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn probe(switch: &str, us: u64) {
+    if crate::ab::pick(switch) != Some(true) {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let long = std::time::Duration::from_micros(us);
+    while began.elapsed() < long {
+        std::hint::spin_loop();
+    }
+}
+
 fn ask(what: &str, from: u32) {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThreadId, OpenThread, THREAD_SET_LIMITED_INFORMATION,
@@ -393,6 +409,250 @@ pub(crate) fn process_class() {
     // SAFETY: our own process.
     let ok = unsafe { SetPriorityClass(GetCurrentProcess(), if on { ABOVE_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS }) };
     tracing::info!(above_normal = on, ok = ok != 0, "the process's priority class (VICTORY_PROCESS_ABOVE)");
+}
+
+/// What becomes of the priorities the title gives its own threads.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TitlePriorities {
+    /// As the title set them (and `victory_hle` passed them on).
+    AsSet,
+    /// None above this: a thread the title set higher runs at it.
+    Most(i32),
+    /// All at normal.
+    Flat,
+}
+
+/// [`TitlePriorities`] of this run: `VICTORY_TITLE_PRIORITY_MOST=<n>` (no
+/// title thread above priority `n`: 1 is above normal, 0 normal),
+/// `VICTORY_TITLE_PRIORITY_MOST=flat` (all at normal), or
+/// `VICTORY_TITLE_PRIORITY_MOST=set` (as the title set them). Unset: 1.
+///
+/// The title gives some of its threads priorities above normal, a few the
+/// highest there are. On the console they have the title's cores to
+/// themselves. Here sixteen processors are all busy at the title's boat
+/// mission, and the thread that prepares submissions and those it shares its
+/// work with run above normal so that a frame does not wait for a processor
+/// (`ask`: without that the frame is 3.1 ms longer, A/B run ab_g38): a title
+/// thread above them takes theirs. Of the title's 56 threads there 14 are
+/// at "highest" and 6 at "time critical".
+///
+/// Measured in one run each, the frame's median by 7 s phases: none above
+/// 1, 33.5 ms against 34.6 as set (fit -0.69 +-0.17 ms; run ab_g41), and
+/// again -0.95 +-0.22 (ab_g42); none above 0 and all at normal, 33.9 both,
+/// and the thread that prepares submissions then stands 4.4 ms a frame for
+/// the title's values instead of 0.9: the title's threads are behind the
+/// eight that translate its lists. (All at 0, 1 and 2 by force, run ab_g39:
+/// 32.9, 33.2 and 34.6 ms.) What the title plays was recorded through run
+/// ab_g42 (`VICTORY_AUDIO_CAPTURE`): no gap in it in either kind of phase.
+///
+/// In an A/B run of diagnostics builds that names `VICTORY_TITLE_PA` or
+/// `VICTORY_TITLE_PB`, by the two together: neither as set, A alone none
+/// above 1, B alone none above 0, both flat.
+fn title_priorities() -> TitlePriorities {
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::bit("VICTORY_TITLE_PA").is_some() || crate::ab::bit("VICTORY_TITLE_PB").is_some() {
+        return match (crate::ab::pick("VICTORY_TITLE_PA") == Some(true), crate::ab::pick("VICTORY_TITLE_PB") == Some(true)) {
+            (false, false) => TitlePriorities::AsSet,
+            (true, false) => TitlePriorities::Most(1),
+            (false, true) => TitlePriorities::Most(0),
+            (true, true) => TitlePriorities::Flat,
+        };
+    }
+    static ASKED: std::sync::OnceLock<TitlePriorities> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| match std::env::var("VICTORY_TITLE_PRIORITY_MOST").ok().as_deref().map(str::trim) {
+        Some("set") => TitlePriorities::AsSet,
+        Some("flat") => TitlePriorities::Flat,
+        Some(n) => n.parse().map_or(TitlePriorities::Most(1), |n: i32| TitlePriorities::Most(n.clamp(-2, 15))),
+        None => TitlePriorities::Most(1),
+    })
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationThread(
+        thread: *mut std::ffi::c_void,
+        class: i32,
+        out: *mut std::ffi::c_void,
+        len: u32,
+        returned: *mut u32,
+    ) -> i32;
+}
+
+/// Whether `address` lies in an image of the title's (the prepared copies
+/// are files named `victory-image-...`).
+fn in_title_image(address: usize) -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
+        GetModuleHandleExW,
+    };
+    // (The modules asked about before: a title has a handful.)
+    static KNOWN: std::sync::Mutex<Vec<(usize, bool)>> = std::sync::Mutex::new(Vec::new());
+    let mut module = std::ptr::null_mut();
+    // SAFETY: a question about an address; the module is not held.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            address as *const u16,
+            &mut module,
+        )
+    };
+    if found == 0 || module.is_null() {
+        return false;
+    }
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, title)) = known.iter().find(|k| k.0 == module as usize) {
+        return title;
+    }
+    let mut path = [0u16; 512];
+    // SAFETY: room for the path, its length given.
+    let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
+    let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
+    let title = path.rsplit(['\\', '/']).next().is_some_and(|file| file.starts_with("victory-image-"));
+    known.push((module as usize, title));
+    title
+}
+
+/// A thread of the title's: its number, a handle kept open, the priority
+/// the title gave it and the one it has from [`settle_title`].
+struct TitleThread {
+    id: u32,
+    handle: usize,
+    set: i32,
+    given: i32,
+}
+
+/// The title's threads at the priorities [`title_priorities`] says, those
+/// that began since the last call too, and those the title has given
+/// another priority since. Called at each frame's end: a comparison and no
+/// more unless what is asked changed or two seconds have passed.
+pub(crate) fn settle_title() {
+    use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcessId, GetThreadPriority, OpenThread, SetThreadPriority, THREAD_QUERY_INFORMATION,
+        THREAD_SET_INFORMATION,
+    };
+    /// What `GetThreadPriority` says of a thread it cannot ask.
+    const UNKNOWN: i32 = 0x7fff_ffff;
+    let asked = title_priorities();
+    let code = match asked {
+        TitlePriorities::AsSet => i32::MIN,
+        TitlePriorities::Most(n) => n,
+        TitlePriorities::Flat => i32::MAX,
+    };
+    static WAS: AtomicI32 = AtomicI32::new(i32::MIN);
+    static LOOKED: AtomicU64 = AtomicU64::new(0);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    static BEGAN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    /// The title's threads, and the numbers of the threads that are not
+    /// the title's.
+    static THREADS: std::sync::Mutex<(Vec<TitleThread>, Vec<u32>)> = std::sync::Mutex::new((Vec::new(), Vec::new()));
+    let now = BEGAN.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let changed = WAS.swap(code, Relaxed) != code;
+    let look = LOOKED.load(Relaxed) == 0 || now.saturating_sub(LOOKED.load(Relaxed)) >= 2000;
+    if !changed && !look {
+        return;
+    }
+    // (Nothing was ever changed and nothing is to be: no look at all.)
+    if asked == TitlePriorities::AsSet && LOOKED.load(Relaxed) == 0 && !changed_ever() {
+        return;
+    }
+    let mut threads = THREADS.lock().unwrap_or_else(|e| e.into_inner());
+    let (title, others) = &mut *threads;
+    let mut new = 0;
+    if look {
+        LOOKED.store(now.max(1), Relaxed);
+        /// `ThreadQuerySetWin32StartAddress`.
+        const START: i32 = 9;
+        // SAFETY: a snapshot of our own, walked with a sized entry; the
+        // handles of the title's threads stay open, the others are closed.
+        unsafe {
+            let own = GetCurrentProcessId();
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snapshot != INVALID_HANDLE_VALUE {
+                let mut entry = THREADENTRY32 {
+                    dwSize: size_of::<THREADENTRY32>() as u32,
+                    ..Default::default()
+                };
+                let mut more = Thread32First(snapshot, &mut entry) != 0;
+                while more {
+                    let id = entry.th32ThreadID;
+                    if entry.th32OwnerProcessID == own && !others.contains(&id) && !title.iter().any(|t| t.id == id) {
+                        let thread = OpenThread(THREAD_QUERY_INFORMATION | THREAD_SET_INFORMATION, 0, id);
+                        let mut start = 0usize;
+                        if !thread.is_null()
+                            && NtQueryInformationThread(thread, START, (&raw mut start).cast(), 8, std::ptr::null_mut()) >= 0
+                            && in_title_image(start)
+                        {
+                            let set = GetThreadPriority(thread);
+                            title.push(TitleThread { id, handle: thread as usize, set, given: set });
+                            new += 1;
+                        } else {
+                            if !thread.is_null() {
+                                CloseHandle(thread);
+                            }
+                            others.push(id);
+                        }
+                    }
+                    more = Thread32Next(snapshot, &mut entry) != 0;
+                }
+                CloseHandle(snapshot);
+            }
+        }
+    }
+    let mut lowered = 0;
+    for thread in title.iter_mut() {
+        // SAFETY: a handle kept open (a thread that ended is not asked: its
+        // handle answers with the unknown priority).
+        let has = unsafe { GetThreadPriority(thread.handle as _) };
+        if has == UNKNOWN {
+            continue;
+        }
+        // (Another than was given here: the title's own word since.)
+        if has != thread.given {
+            thread.set = has;
+        }
+        let want = match asked {
+            TitlePriorities::AsSet => thread.set,
+            TitlePriorities::Most(most) => thread.set.min(most),
+            TitlePriorities::Flat => 0,
+        };
+        if want != has {
+            // SAFETY: as above.
+            unsafe { SetThreadPriority(thread.handle as _, want) };
+        }
+        thread.given = want;
+        lowered += usize::from(want != thread.set);
+    }
+    // Said when what is asked changes, and for the first time once the
+    // title's threads are there (some forty begin while it loads).
+    if (changed && !title.is_empty()) || (title.len() >= 40 && SAID.swap(1, Relaxed) == 0) {
+        let mut by: std::collections::BTreeMap<i32, usize> = std::collections::BTreeMap::new();
+        for thread in title.iter() {
+            *by.entry(thread.set).or_default() += 1;
+        }
+        tracing::info!(
+            asked = ?asked,
+            threads = title.len(),
+            new,
+            changed = lowered,
+            as_the_title_set_them = ?by,
+            "the title's threads' priorities (VICTORY_TITLE_PRIORITY_MOST)"
+        );
+    }
+}
+
+/// Whether an A/B run may change what [`title_priorities`] says (then the
+/// title's threads are looked for although nothing is asked yet).
+fn changed_ever() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::bit("VICTORY_TITLE_PA").is_some() || crate::ab::bit("VICTORY_TITLE_PB").is_some() {
+        return true;
+    }
+    false
 }
 
 /// Diagnostics: the threads of [`boost_by`] whose switch changes while the

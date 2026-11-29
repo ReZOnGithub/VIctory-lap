@@ -1044,6 +1044,13 @@ fn runs_most() -> usize {
 /// (`VICTORY_SUBMIT_FRAMES`; 1: the frame before is sent, this one may not be;
 /// 0: both are).
 fn frames_most() -> usize {
+    // (One more in an A/B run's phases that name `VICTORY_FRAMES_MORE`: the
+    // title's threads waited 7.7 ms a frame at their presents while the
+    // thread that prepares submissions stood 1 to 2.5 ms for their lists.)
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_FRAMES_MORE") == Some(true) {
+        return 2;
+    }
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| number("VICTORY_SUBMIT_FRAMES").unwrap_or(1))
 }

@@ -207,7 +207,6 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
 
 /// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
-    static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
     let _mapping = crate::watch::title_memory_reading();
     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
@@ -220,9 +219,25 @@ pub(crate) fn land(back: &Back) {
     }
     let (at, end) = back.range();
     let size = end - at;
-    let mut tiled = vec![0u8; size];
+    // (The thread's own room for it, kept: a dozen textures of a quarter of
+    // a megabyte land every frame at the title's sea.)
+    thread_local! {
+        static TILED: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    TILED.with(|kept| {
+        let mut tiled = kept.borrow_mut();
+        tiled.clear();
+        tiled.resize(size, 0);
+        land_tiled(back, at, &mut tiled);
+    });
+}
+
+/// [`land`], with room for the texture's title bytes.
+fn land_tiled(back: &Back, at: usize, tiled: &mut [u8]) {
+    static COPIED: AtomicU64 = AtomicU64::new(0);
+    let size = tiled.len();
     // Keep title bytes the subresources do not cover.
-    if !crate::host::read_into(at as *const u8, &mut tiled) {
+    if !crate::host::read_into(at as *const u8, tiled) {
         return;
     }
     let mut data = std::ptr::null_mut();
@@ -239,7 +254,7 @@ pub(crate) fn land(back: &Back) {
         let len = pitch * rows as usize * f.Depth as usize;
         // SAFETY: the subresource's part of the mapped buffer.
         let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
-        if let Err(e) = back.layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
+        if let Err(e) = back.layout.tile(tiled, mip, slice, linear, pitch, pitch * rows as usize) {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
             // SAFETY: mapped above.

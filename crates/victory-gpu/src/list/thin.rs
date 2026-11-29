@@ -630,6 +630,10 @@ fn start() {
                         }
                     }
                 };
+                // Diagnostics: a part is translated 0.1 ms later in an A/B
+                // run's phases that name the switch.
+                #[cfg(feature = "diagnostics")]
+                crate::cores::probe("VICTORY_PROBE_PART", 100);
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run(part))).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }

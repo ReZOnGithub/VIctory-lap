@@ -2967,6 +2967,12 @@ fn sender() -> &'static Sender {
                     SENDING[1].fetch_add((began - job.given).as_micros() as u64, Ordering::Relaxed);
                     SENDING[2].fetch_add(1, Ordering::Relaxed);
                 }
+                // Diagnostics: a submission is sent 0.1 ms later in an
+                // A/B run's phases that name the switch.
+                #[cfg(feature = "diagnostics")]
+                if submission {
+                    crate::cores::probe("VICTORY_PROBE_SEND", 100);
+                }
                 {
                     let _sending = crate::timeline::span("sending, beside");
                     (job.send)();
@@ -5622,11 +5628,84 @@ pub(crate) fn walls_trace() -> bool {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
-    // Textures shaders wrote that the title reads on the CPU
-    // ([`crate::texback`]).
+    texture_backs_land(list);
+    small_backs_land(list);
+}
+
+/// [`read_backs`]' first half: textures shaders wrote that the title reads
+/// on the CPU ([`crate::texback`]).
+fn texture_backs_land(list: &HostList) {
     for back in &list.deferred().texture_backs {
         crate::texback::land(back);
     }
+}
+
+/// Whether a landing's texture read-backs ([`texture_backs_land`]) are
+/// landed by a thread of their own while the landing does what comes before
+/// the telling (`VICTORY_BACKS_BESIDE=1`; off: on the landing's thread,
+/// right before each flight's telling, as before; A/B-able).
+///
+/// At the title's sea a dozen textures of up to a quarter of a megabyte are
+/// tiled into title memory every frame, and one landing a frame stood 2.5 to
+/// 4.8 ms at them with the card done and nothing told yet (timeline n11).
+/// A texture's title memory is its own: nothing else of a landing writes
+/// there. They keep their order among themselves, and all are in title
+/// memory before anything of the landing is told.
+///
+/// Measured: frame +0.16 +-0.14 ms (A/B run ab_g35), and a landing with
+/// texture read-backs told a millisecond later (`VICTORY_PROBE_TELL`, two
+/// such landings a frame) -0.22 +-0.14 in the same run: the frame does not
+/// wait for that telling.
+fn backs_beside() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_BACKS_BESIDE") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BACKS_BESIDE").is_some_and(|v| v == "1"))
+}
+
+/// Gives the texture read-backs of `lists` (addresses of host lists) to the
+/// thread that lands them beside a landing; what comes back says when they
+/// are done. `None`: there is no such thread, and they are the caller's
+/// still.
+///
+/// The caller keeps the lists alive, and nothing resets them, until it has
+/// heard.
+fn backs_later(lists: Vec<usize>) -> Option<std::sync::mpsc::Receiver<()>> {
+    type Job = (Vec<usize>, std::sync::mpsc::SyncSender<()>);
+    static TO: OnceLock<Option<std::sync::mpsc::Sender<Job>>> = OnceLock::new();
+    let to = TO
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Job>();
+            std::thread::Builder::new()
+                .name("victory-backs".into())
+                .spawn(move || {
+                    crate::cores::keep_helper_on_fast_cores("victory-backs");
+                    for (lists, done) in rx {
+                        {
+                            let _landing = crate::timeline::span("landing: texture read-backs, beside");
+                            for list in lists {
+                                // SAFETY: host lists of flights a landing
+                                // holds until it has heard of this.
+                                texture_backs_land(unsafe { &*(list as *const HostList) });
+                            }
+                        }
+                        let _ = done.send(());
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()?;
+    let (done, wait) = std::sync::mpsc::sync_channel(1);
+    to.send((lists, done)).ok()?;
+    Some(wait)
+}
+
+/// [`read_backs`]' second half: the small targets copied into read-back
+/// buffers of ours.
+fn small_backs_land(list: &HostList) {
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
@@ -7026,6 +7105,10 @@ impl Host {
     fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let landing = std::time::Instant::now();
         let mut stage = crate::timeline::span("landing: what is to be looked through");
+        // [`backs_beside`]: heard from before anything is told.
+        let mut backs_wait = None;
+        #[cfg(feature = "diagnostics")]
+        let mut textures_back = false;
         {
             let flights: Vec<&Flight> = items
                 .iter()
@@ -7045,6 +7128,26 @@ impl Host {
                         self.removal_data(&runs),
                         last_notes(&runs)
                     ));
+                }
+                // Diagnostics: a landing of flights begins 0.2 ms later in
+                // an A/B run's phases that name the switch.
+                #[cfg(feature = "diagnostics")]
+                crate::cores::probe("VICTORY_PROBE_LAND", 200);
+                // (The diagnostics' probe below wants to know of them too.)
+                if (backs_beside() || cfg!(feature = "diagnostics")) && !crate::lazy::on() {
+                    let lists: Vec<usize> = flights
+                        .iter()
+                        .flat_map(|f| f.order.iter().map(|&i| f.lists[i].host()))
+                        .filter(|host| !host.deferred().texture_backs.is_empty())
+                        .map(|host| std::ptr::from_ref(host) as usize)
+                        .collect();
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        textures_back = !lists.is_empty();
+                    }
+                    if !lists.is_empty() && backs_beside() {
+                        backs_wait = backs_later(lists);
+                    }
                 }
                 let plans: Vec<(&CardPlan, u64)> = flights.iter().filter_map(|f| Some((f.card.as_ref()?, f.fence))).collect();
                 // (Each byte once: the ranges are joined.)
@@ -7097,6 +7200,25 @@ impl Host {
         }
         // In the order given: what tells the title the card is done.
         stage.next("landing: read-backs, telling the title");
+        // (The texture read-backs given away are all in title memory first.)
+        let textures_landed = match backs_wait {
+            Some(wait) => {
+                let _waiting = crate::timeline::span("landing: the texture read-backs beside, waited for");
+                wait.recv().is_ok()
+            }
+            None => false,
+        };
+        // Diagnostics: a landing with texture read-backs tells a millisecond
+        // later in an A/B run's phases that name the switch.
+        #[cfg(feature = "diagnostics")]
+        if textures_back {
+            crate::cores::probe("VICTORY_PROBE_TELL", 1000);
+            static PROBED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = PROBED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_multiple_of(1024) {
+                tracing::info!(landings = n, frame = crate::frame::current(), "landings with texture read-backs so far (VICTORY_PROBE_TELL delays each)");
+            }
+        }
         let mut last = 0;
         let mut landed = Vec::new();
         let mut telling = std::time::Instant::now();
@@ -7120,7 +7242,10 @@ impl Host {
                         }
                     }
                     for &i in &flight.order {
-                        read_backs(flight.lists[i].host());
+                        if !textures_landed {
+                            texture_backs_land(flight.lists[i].host());
+                        }
+                        small_backs_land(flight.lists[i].host());
                     }
                     if tell_first {
                         tidy.push(flight);
@@ -12688,6 +12813,11 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
     ) -> Option<bool> {
+        // Diagnostics: the thread that prepares submissions works a
+        // millisecond more a frame in an A/B run's phases that name the
+        // switch.
+        #[cfg(feature = "diagnostics")]
+        crate::cores::probe("VICTORY_PROBE_LANE", 1000);
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {

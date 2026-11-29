@@ -586,6 +586,10 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         return;
     }
     let _called = crate::timeline::span("the title's ExecuteCommandLists");
+    // Diagnostics: the call takes 0.1 ms longer in an A/B run's phases that
+    // name the switch.
+    #[cfg(feature = "diagnostics")]
+    crate::cores::probe("VICTORY_PROBE_ECL", 100);
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
     #[cfg(windows)]
@@ -1089,6 +1093,7 @@ extern "system" fn present(
             Shown { frame, resource },
         );
         called.end();
+        crate::cores::settle_title();
         #[cfg(feature = "diagnostics")]
         frame_ends();
         return S_OK;
@@ -1133,6 +1138,8 @@ extern "system" fn present(
     #[cfg(not(windows))]
     let _ = (planes, plane_parameters);
     called.end();
+    #[cfg(windows)]
+    crate::cores::settle_title();
     #[cfg(all(windows, feature = "diagnostics"))]
     frame_ends();
     S_OK
