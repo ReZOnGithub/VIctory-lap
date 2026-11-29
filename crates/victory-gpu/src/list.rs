@@ -334,6 +334,95 @@ fn swap_reset(this: This) -> bool {
     true
 }
 
+/// Host lists that have run, reset, closed again and marked pristine: what
+/// a submitted list of ours is given in place of its host list
+/// ([`detach`]), made ready beside ([`ready_later`]).
+#[cfg(windows)]
+static CLOSED: std::sync::Mutex<Vec<Idle>> = std::sync::Mutex::new(Vec::new());
+
+/// [`CLOSED`] holds this many at most; the rest go to [`IDLE`], open.
+#[cfg(windows)]
+const CLOSED_MOST: usize = 384;
+
+/// Whether the host lists of submissions that have run are reset, closed and
+/// marked pristine by a thread of their own, and a submitted list is given
+/// one of those (`VICTORY_LISTS_READY=1`; off: the thread that prepares
+/// submissions resets each when its submission has landed and closes one
+/// for each list it submits; A/B-able). Measured: frame +0.21 +-0.19 ms
+/// (A/B run ab_g29): what that thread saves it stands for lists instead.
+///
+/// Some 130 lists a frame at the title's boat mission, a call of the
+/// driver's each way on the thread the frame waits for (profile n10: 0.2 ms
+/// a frame in the resets, 0.9 in `detach` and `detach_parts`).
+#[cfg(windows)]
+fn lists_ready() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_LISTS_READY") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LISTS_READY").is_some_and(|v| v == "1"))
+}
+
+/// Gives `host`, whose submission has run, to the thread that makes such
+/// lists ready ([`lists_ready`]); false if there is none (then it is the
+/// caller's still... it is dropped: a new one is made when needed).
+#[cfg(windows)]
+fn ready_later(host: crate::host::HostList) {
+    static TO: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Idle>>> = std::sync::OnceLock::new();
+    let to = TO.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Idle>();
+        std::thread::Builder::new()
+            .name("victory-list-ready".into())
+            .spawn(move || {
+                // (What the thread that prepares submissions takes its
+                // lists from: ahead of the threads nobody waits for.)
+                crate::cores::boost_by("VICTORY_BOOST_CLOSE");
+                for Idle(host, _) in rx {
+                    // As the title's reset does: what the list kept for its
+                    // commands goes, its allocators stay.
+                    host.reset();
+                    let bytes = host.scratch_kept();
+                    if CLOSED.lock().unwrap_or_else(|e| e.into_inner()).len() < CLOSED_MOST {
+                        host.close();
+                        host.mark_pristine();
+                        CLOSED.lock().unwrap_or_else(|e| e.into_inner()).push(Idle(host, bytes));
+                        continue;
+                    }
+                    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+                    if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+                        idle.0.push(Idle(host, bytes));
+                        idle.1 += bytes;
+                    }
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    if let Some(to) = to {
+        let _ = to.send(Idle(host, 0));
+    }
+}
+
+/// A host list closed and pristine, for a submitted list of ours: one made
+/// ready beside ([`CLOSED`]), or a fresh one closed here.
+#[cfg(windows)]
+fn closed_list() -> Option<crate::host::HostList> {
+    if lists_ready()
+        && let Some(Idle(host, _)) = CLOSED.lock().unwrap_or_else(|e| e.into_inner()).pop()
+    {
+        return Some(host);
+    }
+    let fresh = fresh_list()?;
+    // A new host list is open; the title's next call on its list is a
+    // reset, which wants it closed (and the title may submit the list
+    // again before that, which runs it empty). Its allocator was reset
+    // already: that reset needs only the list's (`HostList::mark_pristine`).
+    fresh.close();
+    fresh.mark_pristine();
+    Some(fresh)
+}
+
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
 #[cfg(windows)]
@@ -365,7 +454,15 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !ran.contains(&i) {
+            continue;
+        }
+        // (`lists_ready`: reset, closed and kept by a thread of their own.)
+        if lists_ready() {
+            ready_later(host);
+            continue;
+        }
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -489,15 +586,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = closed_list() else {
             continue;
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed (and the title may submit the list
-        // again before that, which runs it empty). Its allocator was reset
-        // already: that reset needs only the list's (`HostList::mark_pristine`).
-        fresh.close();
-        fresh.mark_pristine();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -564,15 +655,9 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = closed_list() else {
             continue;
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed (and the title may submit the list
-        // again before that, which runs it empty). Its allocator was reset
-        // already: that reset needs only the list's (`HostList::mark_pristine`).
-        fresh.close();
-        fresh.mark_pristine();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.

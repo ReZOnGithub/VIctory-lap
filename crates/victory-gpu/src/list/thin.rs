@@ -591,6 +591,18 @@ fn start() {
                 let (recording, part) = {
                     let mut ready = held(&READY);
                     loop {
+                        // (Diagnostics: threads past the eighth stand by in
+                        // an A/B run's phases that name `VICTORY_THIN_EIGHT`,
+                        // to compare eight with more in one run.)
+                        #[cfg(feature = "diagnostics")]
+                        if i >= 8 && crate::ab::pick("VICTORY_THIN_EIGHT") == Some(true) {
+                            // (Asleep, not waiting: a wake meant for a
+                            // thread that works must not come here.)
+                            drop(ready);
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            ready = held(&READY);
+                            continue;
+                        }
                         // (A hurried one first, if there ever was one.)
                         let hurried = if EVER_HURRIED.load(Relaxed) { ready.iter().position(|(r, _)| r.hurried.load(Relaxed)) } else { None };
                         match hurried.and_then(|i| ready.remove(i)).or_else(|| ready.pop_front()) {

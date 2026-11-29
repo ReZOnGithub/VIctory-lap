@@ -2092,7 +2092,18 @@ fn wide_each_ends(n: usize, work: impl Fn(usize) + Send + Sync + 'static) -> [u6
     let few = crate::ab::pick("VICTORY_WIDE_FEW") == Some(true);
     #[cfg(not(feature = "diagnostics"))]
     let few = false;
-    let kept = if few { wide_threads().min(4) } else { wide_threads() };
+    // (`VICTORY_WIDE_EIGHT` likewise: eight at most, where more are kept.)
+    #[cfg(feature = "diagnostics")]
+    let eight = crate::ab::pick("VICTORY_WIDE_EIGHT") == Some(true);
+    #[cfg(not(feature = "diagnostics"))]
+    let eight = false;
+    let kept = if few {
+        wide_threads().min(4)
+    } else if eight {
+        wide_threads().min(8)
+    } else {
+        wide_threads()
+    };
     let threads = (kept + 1).min(n);
     let serve = wide_serve_on();
     let pool = workers();
