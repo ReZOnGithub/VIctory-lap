@@ -4566,6 +4566,27 @@ impl State {
                 // With [`table_by_content`]: whatever its address.
                 ((if table_by_content() { heap.start } else { table }, n, h.0), shape.0)
             };
+            // Diagnostics (`VICTORY_TABLE_CENSUS=1`): whether a table of
+            // these records was made in an earlier frame.
+            #[cfg(feature = "diagnostics")]
+            if table_census::on() {
+                let (mut all, mut views) = (RecordHash::default(), RecordHash::default());
+                let mut constants = 0u32;
+                for k in 0..n {
+                    let at = table + u64::from(k) * 32;
+                    // SAFETY: a descriptor slot in title memory, as above.
+                    let record = unsafe { (at as *const [u32; 3]).read_unaligned() };
+                    all.add(record);
+                    let constant = crate::descriptor::record_is_constant(record);
+                    constants += u32::from(constant);
+                    views.add(if constant { [u32::MAX, 0, 0] } else { record });
+                    if !constant {
+                        table_census::note(2, record[0] as u64 ^ (u64::from(record[1]) << 32) ^ (u64::from(record[2]) << 17), 1);
+                    }
+                }
+                table_census::note(0, all.0 ^ u64::from(n), n);
+                table_census::note(1, views.0 ^ u64::from(n), n - constants);
+            }
             // Whether its constant buffers' own slots are left out
             // ([`cbv_skip`]): a table whose constant buffers the shader reads
             // through slots of their own and nothing through the table's base
@@ -4693,6 +4714,9 @@ impl State {
                                 format!("{}; {}", apart_text(f), table_places_line(f))
                             );
                             kept_line(f);
+                            if table_census::on() {
+                                tracing::info!("{}", table_census::line(f));
+                            }
                             *g = Some((std::time::Instant::now(), frame));
                         }
                     }
@@ -5815,6 +5839,59 @@ fn slot_afresh(
         }
     }
     None
+}
+
+/// Diagnostics (`VICTORY_TABLE_CENSUS=1`): of the tables made afresh, how
+/// many hold records a table of an earlier frame held: all of them alike
+/// (0), alike but for their constant buffers (1); and of their views one by
+/// one (2). What a table kept across frames could be found by.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod table_census {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub(crate) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_CENSUS").is_some_and(|v| v == "1"))
+    }
+
+    const SHARDS: usize = 64;
+    /// By kind: the hash and the frame it was last seen in.
+    static SEEN: [[Mutex<Option<HashMap<u64, u64>>>; SHARDS]; 3] = [const { [const { Mutex::new(None) }; SHARDS] }; 3];
+    /// By kind: seen in an earlier frame, seen in this frame before, never
+    /// seen; and the slots of each.
+    static COUNTS: [[AtomicU64; 6]; 3] = [const { [const { AtomicU64::new(0) }; 6] }; 3];
+
+    pub(super) fn note(kind: usize, hash: u64, slots: u32) {
+        let frame = crate::frame::current();
+        let mut shard = SEEN[kind][(hash >> 7) as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+        let map = shard.get_or_insert_with(HashMap::new);
+        // (Kept small: what was not seen for 600 frames goes.)
+        if map.len() > 400_000 {
+            map.retain(|_, last| frame.saturating_sub(*last) < 600);
+        }
+        let which = match map.insert(hash, frame) {
+            Some(last) if last < frame => 0,
+            Some(_) => 1,
+            None => 2,
+        };
+        COUNTS[kind][which].fetch_add(1, Relaxed);
+        COUNTS[kind][3 + which].fetch_add(u64::from(slots), Relaxed);
+    }
+
+    pub(super) fn line(f: f64) -> String {
+        let names = ["whole tables", "tables but for their constant buffers", "views"];
+        let mut out = Vec::new();
+        for (kind, name) in names.iter().enumerate() {
+            let c: [f64; 6] = std::array::from_fn(|i| COUNTS[kind][i].swap(0, Relaxed) as f64 / f);
+            out.push(format!(
+                "{name}: {:.0} as in an earlier frame ({:.0} slots), {:.0} as earlier in this frame ({:.0}), {:.0} new ({:.0})",
+                c[0], c[3], c[1], c[4], c[2], c[5]
+            ));
+        }
+        format!("table census per frame (VICTORY_TABLE_CENSUS): {}", out.join("; "))
+    }
 }
 
 /// Buckets of 64 Ki title heap slots of [`TABLE_PLACES`].
