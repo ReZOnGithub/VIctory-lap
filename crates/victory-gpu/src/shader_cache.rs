@@ -105,6 +105,11 @@ fn build() -> [u8; 32] {
         bytes.extend_from_slice(&limit.to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
+        // And the console's early depth test (on by default: named while
+        // it is, so that translations cached before it was are not served).
+        if victory_shader::emit::early_depth() {
+            bytes.extend_from_slice(b"early depth");
+        }
         // So are the switches that pick the form of a wave64 program:
         // without them here a run with `VICTORY_WAVE_WIDE=0` was
         // served the translations an earlier run of the same
