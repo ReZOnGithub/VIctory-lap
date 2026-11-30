@@ -196,7 +196,7 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
         return false;
     }
     runs.iter().any(|list| {
-        list.deferred().copies.iter().any(|step| match step {
+        list.deferred().steps().iter().any(|step| match step {
             Step::Refresh(shadow, at, len) => copies
                 .iter()
                 .any(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))),
@@ -415,13 +415,13 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
 fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
     // (Room for all at once: growing them step by step was 0.2 ms a frame
     // of the thread that prepares submissions, profile n5.)
-    let all: usize = runs.iter().map(|list| list.deferred().copies.len()).sum();
+    let all: usize = runs.iter().map(|list| list.deferred().steps().len()).sum();
     let mut does = Vec::with_capacity(all);
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
     let mut steps = Vec::with_capacity(all);
     for list in runs {
-        for (i, step) in list.deferred().copies.iter().enumerate() {
+        for (i, step) in list.deferred().steps().iter().enumerate() {
             does.push(match step {
                 &Step::Copy(dst, src, len) => Does::Copy {
                     dst,
@@ -468,7 +468,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
         return None;
     }
     // (Most submissions have none.)
-    let first = runs.iter().position(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Placed(_))))?;
+    let first = runs.iter().position(|l| l.deferred().steps().iter().any(|s| matches!(s, Step::Placed(_))))?;
     if first + 1 == runs.len() {
         return None;
     }
@@ -509,7 +509,7 @@ type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefau
 /// in it) go.
 fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<FillTo> {
     let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0)?;
-    match list.deferred().copies.get(step.1)? {
+    match list.deferred().steps().get(step.1)? {
         Step::Fill(_, _, _, to) => to.clone(),
         _ => None,
     }

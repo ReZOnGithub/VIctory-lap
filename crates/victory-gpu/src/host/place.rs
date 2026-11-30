@@ -121,14 +121,15 @@ pub(super) fn read_by(runs: &[&HostList], written: &[(usize, usize)]) -> bool {
     let waits = |p: &Placed| matches!(p.waits(written), Waits::ForReaders);
     if all {
         for list in runs {
-            let steps = &list.deferred().copies;
+            let mut deferred = list.deferred();
+            let steps = deferred.steps();
             let placed = steps.iter().filter_map(|s| if let Step::Placed(p) = s { Some(p) } else { None });
             let placed: Vec<_> = placed.filter(|p| waits(p)).map(|p| (p.dst, p.dst + p.len)).collect();
             join_ranges(&mut ranges, placed);
         }
     }
     runs.iter().any(|list| {
-        list.deferred().copies.iter().any(|step| {
+        list.deferred().steps().iter().any(|step| {
             // What reads, by kind ([`READERS`]).
             let (read, kind) = match step {
                 Step::Placed(p) => {
@@ -286,7 +287,7 @@ impl HostList {
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
         let mut deferred = self.deferred();
-        deferred.copies.push(Step::Placed(Placed {
+        deferred.steps().push(Step::Placed(Placed {
             dst,
             src,
             len,

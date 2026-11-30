@@ -12,6 +12,8 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+mod memo;
+pub(crate) use memo::line as memo_line;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -226,6 +228,10 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
     STARTED.call_once(|| {
         let made = std::thread::Builder::new().name("victory-heap-sync".into()).spawn(|| {
             crate::cores::keep_on_fast_cores("victory-heap-sync");
+            // At normal (`VICTORY_NORMAL_HEAP_SYNC=1`, off unless set;
+            // A/B-able): above normal it measured +0.50 +-0.33 ms against
+            // normal at the boat (A/B run ab_g63).
+            crate::cores::normal_if("VICTORY_NORMAL_HEAP_SYNC");
             let rounds = || SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
             /// A round is over, however it ends.
             struct Over;

@@ -475,6 +475,12 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Pipelines left out at their creation (`make::rt_resolve_left_out`).
+#[cfg(windows)]
+pub(crate) fn left_out() -> u64 {
+    make::left_out()
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -519,7 +525,11 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(pipeline(this)).is_some()
+    if this.is_null() {
+        return false;
+    }
+    let p = pipeline(this);
+    skipped_shader(p).is_some() || make::dropped_now(&p.host)
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped

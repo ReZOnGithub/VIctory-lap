@@ -18,6 +18,9 @@ use crate::host::host;
 /// 5 ms of a frame, timeline thin-6).
 struct Slots(Vec<std::sync::atomic::AtomicU64>);
 
+/// Whether any dynamic slot was ever made from a template ([`HostHeap::unrun`]).
+static TEMPLATES_EVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl Slots {
     fn new(count: usize) -> Self {
         let mut bits = Vec::new();
@@ -1714,6 +1717,31 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
+        // Diagnostics: what the device says its largest view heap is, and the
+        // largest it makes (the title's heap is 1,245,184 views; past the
+        // host's, tables are made afresh per draw).
+        {
+            let mut o19 = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+            // SAFETY: the feature query writes the structure of the given size.
+            let said = unsafe {
+                host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19, (&raw mut o19).cast(), size_of_val(&o19) as u32)
+            }
+            .is_ok()
+            .then_some(o19.MaxViewDescriptorHeapSize);
+            let (mut lo, mut hi) = (PORTABLE_VIEWS, UNCAPPED_VIEWS);
+            if fits(hi) {
+                lo = hi;
+            }
+            while hi - lo > 4096 {
+                let mid = lo + (hi - lo) / 2;
+                if fits(mid) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            tracing::info!(said = ?said, made = lo, "largest shader-visible view heap: as the device says, and as it makes one");
+        }
         let twins = raw_twins() && fits(2 * RAW_TWINS);
         if twins {
             victory_shader::emit::set_raw_views(RAW_TWINS);
@@ -3244,7 +3272,12 @@ impl HostHeap {
                 let basis = if kept_on { basis_of(&view) } else { Basis::Recording };
                 let stamp = stamp.filter(|s| basis_stamp(&view, basis, *s));
                 let twin = twinned(&view);
-                let Some(kept) = make_twinned(&view, views.slot(at), Some(views.slot(at + 1))) else {
+                // The raw twin only where the heap has twins: without them
+                // (`raw_twins`, off on this card) no table takes it
+                // (`listed_tail`), and making it was a second descriptor per
+                // view made ([`listed_twins`]).
+                let twin_at = (twins || listed_twins()).then(|| views.slot(at + 1));
+                let Some(kept) = make_twinned(&view, views.slot(at), twin_at) else {
                     if kept_on {
                         views.free.push(at);
                     }
@@ -3402,6 +3435,7 @@ impl HostHeap {
                 // template.
                 self.keep_locked(index, None);
                 if let Some(at) = index.checked_sub(self.count) {
+                    TEMPLATES_EVER.store(true, std::sync::atomic::Ordering::Relaxed);
                     self.runs.set(at as usize, Some(t));
                 }
             }
@@ -3411,6 +3445,11 @@ impl HostHeap {
 
     /// Dynamic slot `index` shows no template's view any more ([`Runs`]).
     fn unrun(&self, index: u32) {
+        // (No template was ever made: no run to clear, and `Runs::set` was
+        // 3.7 ms a frame at Jason's house with templates off.)
+        if !TEMPLATES_EVER.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         if let Some(at) = index.checked_sub(self.count) {
             self.runs.set(at as usize, None);
         }
@@ -4679,6 +4718,7 @@ fn buffer_srv(
     }
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+    let srv_flags = buffer.Flags.0 as u32;
     let width = shadow.width();
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4698,11 +4738,20 @@ fn buffer_srv(
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     }
     let host = host()?;
-    // SAFETY: a live buffer and a slot of our heap.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(&shadow.buffer, Some(&desc), at)
+    let key = super::memo::Key {
+        kind: 0,
+        id: shadow.id(),
+        format: desc.Format.0 as u32,
+        first,
+        count,
+        stride,
+        flags: srv_flags,
+        extra: u64::from(desc.Shader4ComponentMapping),
     };
+    super::memo::view(key, at, |to| {
+        // SAFETY: a live buffer and a slot of our heap.
+        unsafe { host.device.CreateShaderResourceView(&shadow.buffer, Some(&desc), to) };
+    });
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
         if let Some((first, count, by)) = window {
@@ -4829,11 +4878,22 @@ fn buffer_uav(
         return None;
     }
     let host = host()?;
-    // SAFETY: a live buffer and a slot of our heap.
-    unsafe {
-        host.device
-            .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
+    // SAFETY: a buffer view's union member.
+    let uav = unsafe { desc.Anonymous.Buffer };
+    let key = super::memo::Key {
+        kind: 1,
+        id: shadow.id(),
+        format: desc.Format.0 as u32,
+        first: uav.FirstElement,
+        count: uav.NumElements,
+        stride: uav.StructureByteStride,
+        flags: uav.Flags.0 as u32,
+        extra: uav.CounterOffsetInBytes,
     };
+    super::memo::view(key, at, |to| {
+        // SAFETY: a live buffer and a slot of our heap.
+        unsafe { host.device.CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), to) };
+    });
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
         if let Some((first, count, by)) = window {
@@ -5131,6 +5191,24 @@ fn basis_of(view: &View) -> Basis {
         _ => None,
     };
     basis.unwrap_or(Basis::Recording)
+}
+
+/// Whether a view made for a list ([`HostHeap::make_listed`]) gets its raw
+/// twin made too where the heap has no twins (`VICTORY_LISTED_TWINS=1`: as
+/// before; off unless set; in an A/B run that names it, as its phase says).
+/// At Jason's house the translating threads made ~1,000 views a frame per
+/// 1,000 draws and each buffer or constant view a twin no table reads
+/// (read-only redesign map, 2026-11-30).
+fn listed_twins() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_LISTED_TWINS")) {
+            return crate::ab::on(bit);
+        }
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LISTED_TWINS").is_some_and(|v| v == "1"))
 }
 
 /// Makes the host descriptor for `view` at `at`: the host resource it

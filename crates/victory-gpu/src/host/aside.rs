@@ -148,6 +148,9 @@ pub(crate) fn begin(work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> std
         std::thread::Builder::new()
             .name("victory-aside".into())
             .spawn(move || {
+                // (Above normal by `VICTORY_BOOST`'s levels. At normal it
+                // costs the frame 0.54 +-0.32 ms at the median at the boat,
+                // A/B run ab_g63: a list's close waits for this pass.)
                 crate::cores::keep_on_fast_cores("victory-aside");
                 jobs.into_iter().for_each(|job| job())
             })

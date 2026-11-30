@@ -176,10 +176,36 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     if used < share(85) {
         (KEPT_MS, u64::MAX)
     } else if used < share(93) {
-        (IDLE_MS, used - share(80))
+        if keep_long() {
+            (LONG_IDLE_MS, used.saturating_sub(share(83)))
+        } else {
+            (IDLE_MS, used - share(80))
+        }
     } else {
         (SHORT_MS, used - share(84))
     }
+}
+
+/// Idle time of [`keep_long`] between 85 and 93 % of the card's budget.
+const LONG_IDLE_MS: u64 = 30_000;
+
+/// Whether host copies of textures go between 85 and 93 % of the card's
+/// budget only once idle for 30 s, and only down to 83 % (`VICTORY_TEXTURE_KEEP_LONG=1`;
+/// off unless set; in an A/B run that names it, as its phase says), instead
+/// of after 5 s down to 80 %. In a heavy scene played (Jason's house, run
+/// play4, the card at 83-84 % of its budget) 191,859 copies (17.8 GB) went
+/// and 57,417 of them (5.0 GB) had to be made and uploaded again, some 12 a
+/// frame; at the boat 1,412 in a whole run.
+fn keep_long() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static BIT: OnceLock<Option<u32>> = OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_TEXTURE_KEEP_LONG")) {
+            return crate::ab::on(bit);
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_KEEP_LONG").is_some_and(|v| v == "1"))
 }
 
 /// Effective idle timeout (in milliseconds) for VRAM-backed host textures,
@@ -2953,6 +2979,9 @@ fn sender() -> &'static Sender {
     STARTED.call_once(|| {
         let _ = std::thread::Builder::new().name("victory-send".into()).spawn(|| {
             crate::cores::keep_on_fast_cores("victory-send");
+            // At normal (`VICTORY_NORMAL_SEND=1`, off unless set; A/B-able):
+            // +0.1 ms a send added nothing to the frame (+0.02, delay probe).
+            crate::cores::normal_if("VICTORY_NORMAL_SEND");
             let sender = SENDER.get().expect("made above");
             loop {
                 let job = {
@@ -3212,7 +3241,7 @@ pub(crate) fn warm<'a>(lists: impl Iterator<Item = &'a HostList>) {
     let mut spans: ByCopy<usize> = ByCopy::default();
     let mut all: Warming = Vec::new();
     for list in lists {
-        for step in &list.deferred().copies {
+        for step in list.deferred().steps().iter() {
             if let Step::Refresh(shadow, address, len) = step {
                 match spans.get(&(std::sync::Arc::as_ptr(shadow) as usize)) {
                     Some(&at) => {
@@ -3594,6 +3623,8 @@ fn drop_later(deferred: Deferred) {
         std::thread::Builder::new()
             .name("victory-dropper".into())
             .spawn(move || {
+                // Below normal with `VICTORY_LOW_CHORES=1` (as the lists' resets).
+                crate::cores::lower_if("VICTORY_LOW_CHORES");
                 for d in rx {
                     drop(d);
                 }
@@ -3608,8 +3639,13 @@ fn drop_later(deferred: Deferred) {
 
 #[derive(Default)]
 struct Deferred {
-    /// Destination, source, bytes.
-    copies: Vec<Step>,
+    /// The list's steps, in order (through [`Deferred::steps`], which puts
+    /// the refreshes gathered so far in front of whatever comes next).
+    steps_raw: Vec<Step>,
+    /// Refreshes asked for since the last step, gathered by host copy: the
+    /// copy and the lowest and past the highest address asked for
+    /// ([`refresh_gather`]).
+    pending: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     uploads: Vec<ID3D12Resource>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
@@ -3674,6 +3710,25 @@ struct Deferred {
 }
 
 impl Deferred {
+    /// The list's steps, with the refreshes gathered so far put first
+    /// ([`refresh_gather`]): whatever is read or pushed next keeps its place
+    /// behind them, as each refresh had been pushed when asked for.
+    fn steps(&mut self) -> &mut Vec<Step> {
+        if !self.pending.is_empty() {
+            self.flush_refreshes();
+        }
+        &mut self.steps_raw
+    }
+
+    /// The gathered refreshes as steps: one per host copy, over the lowest
+    /// to the highest address asked for, as the submitting thread's
+    /// `Batch::add` joins them in any case.
+    fn flush_refreshes(&mut self) {
+        for (shadow, from, to) in self.pending.drain(..) {
+            self.steps_raw.push(Step::Refresh(shadow, from, to - from));
+        }
+    }
+
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -4394,7 +4449,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
     // Whether a copy at its place waits for flights if a step reads it.
     let mut placed = false;
     for list in runs {
-        for step in &list.deferred().copies {
+        for step in list.deferred().steps().iter() {
             match step {
                 &Step::Copy(dst, src, len) => {
                     if let Some(_read) = copy_blocked(written, dst, src, len) {
@@ -4532,7 +4587,7 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
     let mut stepped_places: ByCopy<Option<usize>> = ByCopy::default();
     let mut known: Option<ByCopy<bool>> = check.then(ByCopy::default);
     for list in runs {
-        let deferred = list.deferred();
+        let mut deferred = list.deferred();
         match deferred.fronts.as_ref().filter(|_| by_fronts) {
             Some(fronts) => {
                 for ((_, shadow), &(from, to)) in fronts.front.shadows.iter().zip(&fronts.asked) {
@@ -4540,7 +4595,7 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
                 }
             }
             None => {
-                for step in &deferred.copies {
+                for step in deferred.steps().iter() {
                     if let Step::Refresh(shadow, address, len) = step {
                         refreshed(&mut spans, &mut places, &mut known, shadow, *address, *address + *len);
                     }
@@ -4548,7 +4603,7 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
             }
         }
         if check {
-            for step in &deferred.copies {
+            for step in deferred.steps().iter() {
                 if let Step::Refresh(shadow, address, len) = step {
                     refreshed(&mut stepped, &mut stepped_places, &mut known, shadow, *address, *address + *len);
                 }
@@ -4690,7 +4745,7 @@ pub(crate) fn join_more(ranges: &mut Vec<(usize, usize)>, more: Vec<(usize, usiz
 /// Whether one of `lists` writes title memory on the CPU ([`Step::Copy`],
 /// [`Step::Run`]).
 pub(crate) fn writes_title(lists: &[&HostList]) -> bool {
-    let by_steps = || lists.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_))));
+    let by_steps = || lists.iter().any(|l| l.deferred().steps().iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_))));
     match summary_mode() {
         Summary::Off => by_steps(),
         Summary::On => lists.iter().any(|l| l.deferred().writes_title),
@@ -4940,6 +4995,8 @@ fn land() {
 /// see it.
 fn late_helper() {
     crate::cores::keep_on_fast_cores("victory-late-wait");
+    // At normal (`VICTORY_NORMAL_LATE=1`, off unless set; A/B-able).
+    crate::cores::normal_if("VICTORY_NORMAL_LATE");
     let Some(host) = host() else {
         return;
     };
@@ -5090,6 +5147,8 @@ struct RelayFetch {
 /// lists and looking at what queues hold are left to [`late_helper`].
 fn relay_worker() {
     crate::cores::keep_on_fast_cores("victory-relay");
+    // At normal (`VICTORY_NORMAL_RELAY=1`, off unless set; A/B-able).
+    crate::cores::normal_if("VICTORY_NORMAL_RELAY");
     let Some(host) = host() else {
         return;
     };
@@ -5594,7 +5653,7 @@ fn declared_by_steps(runs: &[&HostList]) -> Vec<Declared> {
     let mut places: ByCopy<usize> = ByCopy::default();
     let mut seen = std::collections::HashSet::<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>::default();
     for list in runs {
-        for step in &list.deferred().copies {
+        for step in list.deferred().steps().iter() {
             if let Step::GpuWrite(shadow, address, len) = step {
                 let key = std::sync::Arc::as_ptr(shadow) as usize;
                 if !seen.insert((key, *address, *len)) {
@@ -7987,7 +8046,7 @@ impl Host {
             let by_steps = || {
                 let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
                 for list in runs {
-                    for step in &list.deferred().copies {
+                    for step in list.deferred().steps().iter() {
                         if let Step::Refresh(shadow, address, len) = step
                             && shadow.asked_ahead()
                         {
@@ -8838,7 +8897,7 @@ impl HostList {
         if list_fronts_kept() {
             let _fronts = crate::timeline::span("closing a host list: what its steps refresh");
             let mut deferred = self.deferred();
-            let fronts = fronts_of(&deferred.copies);
+            let fronts = fronts_of(&deferred.steps());
             deferred.fronts = Some(Box::new(fronts));
         }
         #[cfg(feature = "diagnostics")]
@@ -8870,7 +8929,7 @@ impl HostList {
     /// place among the list's steps; they are there when the list is closed.
     pub(crate) fn refreshes_coming(&self, work: impl FnOnce() -> Vec<aside::Refresh> + Send + 'static) {
         self.take_coming();
-        let at = self.deferred().copies.len();
+        let at = self.deferred().steps().len();
         let coming = aside::begin(work);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = Some((at, coming));
     }
@@ -8885,9 +8944,9 @@ impl HostList {
             coming.wait()
         };
         let mut deferred = self.deferred();
-        let at = at.min(deferred.copies.len());
+        let at = at.min(deferred.steps().len());
         deferred
-            .copies
+            .steps()
             .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
     }
 
@@ -9528,8 +9587,8 @@ impl HostList {
     /// bottom-of-pipe write. State set on the list does not count.
     pub(crate) fn untouched(&self) -> bool {
         {
-            let deferred = self.deferred();
-            if !(deferred.copies.is_empty()
+            let mut deferred = self.deferred();
+            if !(deferred.steps().is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.textures.is_empty()
@@ -9576,6 +9635,7 @@ impl HostList {
         self.used_pipeline(name);
     }
 
+    #[allow(clippy::needless_lifetimes)]
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
         self.deferred.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -9602,7 +9662,7 @@ impl HostList {
         // A copy that goes on where the one recorded just before it ended,
         // source and destination both: with `join_copies` the two are one
         // step.
-        if let Some(Step::Copy(d, s, n)) = deferred.copies.last_mut()
+        if let Some(Step::Copy(d, s, n)) = deferred.steps().last_mut()
             && continues((*d, *s, *n), (dst as usize, src as usize, len))
         {
             COPIES_JOINED[1].fetch_add(1, Ordering::Relaxed);
@@ -9614,7 +9674,7 @@ impl HostList {
             }
         }
         deferred
-            .copies
+            .steps()
             .push(Step::Copy(dst as usize, src as usize, len));
         deferred.writes_title |= list_summary();
         deferred.title_written();
@@ -9625,7 +9685,7 @@ impl HostList {
     /// memory at `dst` when the list is submitted.
     pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize) {
         self.deferred()
-            .copies
+            .steps()
             .push(Step::Fill(dst as usize, src as usize, len, None));
     }
 
@@ -9648,7 +9708,7 @@ impl HostList {
     /// title heap's address, and the slot) shows.
     pub(crate) fn defer_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: (usize, u32)) {
         self.deferred()
-            .copies
+            .steps()
             .push(Step::Fill(dst as usize, src as usize, len, Some(card_steps::FillTo::Slot(slot.0, slot.1))));
     }
 
@@ -9656,12 +9716,14 @@ impl HostList {
     /// [`HostList::upload`] made.
     pub(crate) fn defer_fill_buffer(&self, buffer: &ID3D12Resource, dst: *mut u8, src: *const u8, len: usize) {
         let to = (card_steps::stage() > 1).then(|| card_steps::FillTo::Buffer(buffer.clone()));
-        self.deferred().copies.push(Step::Fill(dst as usize, src as usize, len, to));
+        self.deferred().steps().push(Step::Fill(dst as usize, src as usize, len, to));
     }
 
     /// Brings `[address, address + len)` of a buffer's host copy up to date
     /// when the list is submitted (once per range until a title copy
-    /// intervenes), keeping the copy alive until the list is reset.
+    /// intervenes), keeping the copy alive until the list is reset. With
+    /// [`refresh_gather`] the ranges asked for between two other steps are
+    /// gathered by host copy and become one step each.
     pub(crate) fn defer_refresh(
         &self,
         shadow: &std::sync::Arc<crate::shadow::Shadow>,
@@ -9669,10 +9731,27 @@ impl HostList {
         len: usize,
     ) {
         let mut deferred = self.deferred();
+        if refresh_gather() {
+            let d = &mut *deferred;
+            let at = std::sync::Arc::as_ptr(shadow);
+            match d.pending.iter_mut().find(|p| std::sync::Arc::as_ptr(&p.0) == at) {
+                Some(p) => {
+                    p.1 = p.1.min(address);
+                    p.2 = p.2.max(address + len);
+                }
+                None => {
+                    if d.pending.len() >= 64 {
+                        d.flush_refreshes();
+                    }
+                    d.pending.push((shadow.clone(), address, address + len));
+                }
+            }
+            return;
+        }
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {
             deferred
-                .copies
+                .steps()
                 .push(Step::Refresh(shadow.clone(), address, len));
         }
     }
@@ -9691,7 +9770,7 @@ impl HostList {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
-            deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
+            deferred.steps().push(Step::GpuWrite(shadow.clone(), address, len));
             if list_summary() {
                 deferred.declared.push((shadow.clone(), address, address + len));
             }
@@ -9832,7 +9911,7 @@ impl HostList {
                     words.add(k).write_volatile(0);
                 }
             });
-            deferred.copies.push(Step::Host(notes, (0, 0)));
+            deferred.steps().push(Step::Host(notes, (0, 0)));
             drop(deferred);
             if let Some(card) = card {
                 self.zero_card_budget(card);
@@ -10085,7 +10164,7 @@ impl HostList {
     /// `work` may write title memory (refreshes after it copy again).
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
         let mut deferred = self.deferred();
-        deferred.copies.push(Step::Run(Box::new(work)));
+        deferred.steps().push(Step::Run(Box::new(work)));
         deferred.writes_title |= list_summary();
         deferred.title_written();
         drop(deferred);
@@ -10094,20 +10173,20 @@ impl HostList {
 
     /// As [`HostList::defer`], for work that writes only host memory.
     pub(crate) fn defer_host(&self, work: impl Fn() + Send + 'static) {
-        self.deferred().copies.push(Step::Host(Box::new(work), (0, 0)));
+        self.deferred().steps().push(Step::Host(Box::new(work), (0, 0)));
     }
 
     /// As [`HostList::defer_host`], for work that reads `len` bytes of title
     /// memory at `from`.
     pub(crate) fn defer_host_read(&self, from: usize, len: usize, work: impl Fn() + Send + 'static) {
-        self.deferred().copies.push(Step::Host(Box::new(work), (from, from + len)));
+        self.deferred().steps().push(Step::Host(Box::new(work), (from, from + len)));
     }
 
     /// Brings a texture's staging buffer up to date when the list is
     /// submitted and records its upload on the prelude if changed, keeping
     /// both staging and host texture alive until the list is reset.
     pub(crate) fn defer_texture(&self, upload: crate::texture::PreludeUpload) {
-        self.deferred().copies.push(Step::Texture(upload));
+        self.deferred().steps().push(Step::Texture(upload));
     }
 
     /// Runs the list's submission-time steps; refreshes go into `batch`
@@ -10143,7 +10222,7 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
         let mut textures: Vec<crate::texture::PreludeUpload> = Vec::new();
-        for (i, step) in self.deferred().copies.iter().enumerate() {
+        for (i, step) in self.deferred().steps().iter().enumerate() {
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
             }
@@ -11462,7 +11541,7 @@ impl Batch {
                     if parts.contains(&n) {
                         touches.push(Touch::Part);
                     }
-                    for step in &list.deferred().copies {
+                    for step in list.deferred().steps().iter() {
                         match step {
                             Step::Refresh(shadow, at, len) => touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len)),
                             Step::GpuWrite(shadow, ..) => touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
@@ -11496,7 +11575,7 @@ impl Batch {
             self.refresh_spans(spans, due, planning);
             return;
         }
-        let steps: usize = runs.iter().map(|list| list.deferred().copies.len()).sum();
+        let steps: usize = runs.iter().map(|list| list.deferred().steps().len()).sum();
         if crate::watch::port_guard_plan() && runs.len() >= 2 && steps >= WIDE_PLAN_STEPS {
             #[derive(Clone, Copy)]
             struct Lists(*const *const HostList, usize);
@@ -11514,7 +11593,7 @@ impl Batch {
                 // SAFETY: as above; a list's deferred steps are behind its lock.
                 let list = unsafe { &**at.0.add(n) };
                 debug_assert!(n < at.1);
-                let front = list_front(&list.deferred().copies, textures);
+                let front = list_front(&list.deferred().steps(), textures);
                 *out[n].lock().unwrap_or_else(|e| e.into_inner()) = Some(front);
             });
             drop(lists);
@@ -11538,7 +11617,7 @@ impl Batch {
                 touches.push(Touch::Part);
             }
             let mut last = 0;
-            for step in &list.deferred().copies {
+            for step in list.deferred().steps().iter() {
                 match step {
                     Step::Refresh(shadow, at, len) => {
                         let key = std::sync::Arc::as_ptr(shadow) as usize;
@@ -11675,7 +11754,7 @@ impl Batch {
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
         let mut touches = Vec::new();
         'steps: for list in runs {
-            for (i, step) in list.deferred().copies.iter().enumerate() {
+            for (i, step) in list.deferred().steps().iter().enumerate() {
                 touches.push(match step {
                     Step::Refresh(shadow, at, len) => {
                         let key = std::sync::Arc::as_ptr(shadow) as usize;
@@ -12702,7 +12781,7 @@ impl Meter {
                     "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                      {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
                      GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
-                     dropped {dropped:.0} without a host pipeline ({making} being made) and \
+                     dropped {dropped:.0} without a host pipeline ({making} being made, {left_out} left out as ray-hit shading without structures) and \
                      {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                      textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
                      {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
@@ -12724,6 +12803,7 @@ impl Meter {
                         crate::resource::PLANES[2].load(Ordering::Relaxed)
                     ),
                     making = crate::pipeline::making(),
+                    left_out = crate::pipeline::left_out(),
                     placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                     objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
                 );
@@ -14731,5 +14811,27 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
     }
+}
+
+/// Whether a list's refreshes are gathered by host copy between its other
+/// steps (`VICTORY_REFRESH_GATHER=0`: one step per range, as before; in an A/B
+/// run that names it, as its phase says): one step each instead of one per
+/// range a draw reads. At Jason's house the translating threads pushed
+/// ~30,000 refresh steps a frame, each a lock, a hash insert and an `Arc`
+/// clone (`defer_refresh` 10.3 ms a frame with callees), and the submitting
+/// thread joined them again per host copy (`Batch::add`). Measured: heavy
+/// scene (Jason's house, camera turning, A/B run abj9) -1.68 +-1.00 ms at the
+/// median, -3.22 +-1.79 mean; boat -0.14 +-0.18 (ab_g66); captures of both
+/// sides alike (capg_off/capg_on).
+fn refresh_gather() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static BIT: OnceLock<Option<u32>> = OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_REFRESH_GATHER")) {
+            return crate::ab::on(bit);
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_GATHER").is_none_or(|v| v != "0"))
 }
 

@@ -721,7 +721,14 @@ pub(crate) fn lock_waits(frames: f64) -> String {
         let [n, ns] = [0, 1].map(|i| WAITS[what][i].swap(0, std::sync::atomic::Ordering::Relaxed));
         format!("{:.0} {:.2} ms", n as f64 / frames, ns as f64 / 1e6 / frames)
     };
-    format!("ranges held {}, journal read {}, journal noted in {}, guards {}", of(0), of(1), of(2), of(3))
+    format!(
+        "ranges held {}, journal read {}, journal noted in {}, guards {} (behind the last to hold them alone, watch.rs: {})",
+        of(0),
+        of(1),
+        of(2),
+        of(3),
+        holders::line(frames)
+    )
 }
 
 /// The page ranges some thread is asking about: asking forgets what it
@@ -3400,6 +3407,7 @@ pub(crate) fn asks() -> [u64; 13] {
 }
 
 /// The guards' lock, the wait for it counted.
+#[track_caller]
 fn guards_timed() -> std::sync::RwLockWriteGuard<'static, Guards> {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -3691,11 +3699,24 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
 });
 
 /// The guards, alone.
+#[track_caller]
 fn guards() -> std::sync::RwLockWriteGuard<'static, Guards> {
     if let Ok(g) = GUARDS.try_write() {
+        #[cfg(feature = "diagnostics")]
+        holders::held_by(std::panic::Location::caller());
         return g;
     }
-    waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()))
+    #[cfg(feature = "diagnostics")]
+    let holder = holders::holder();
+    #[cfg(feature = "diagnostics")]
+    let began = std::time::Instant::now();
+    let g = waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()));
+    #[cfg(feature = "diagnostics")]
+    {
+        holders::waited_for(holder, began.elapsed());
+        holders::held_by(std::panic::Location::caller());
+    }
+    g
 }
 
 /// The guards, shared (renderer port #6): what changes a block's state holds
@@ -3704,7 +3725,66 @@ fn guards_shared() -> std::sync::RwLockReadGuard<'static, Guards> {
     if let Ok(g) = GUARDS.try_read() {
         return g;
     }
-    waited(3, || GUARDS.read().unwrap_or_else(|e| e.into_inner()))
+    #[cfg(feature = "diagnostics")]
+    let holder = holders::holder();
+    #[cfg(feature = "diagnostics")]
+    let began = std::time::Instant::now();
+    let g = waited(3, || GUARDS.read().unwrap_or_else(|e| e.into_inner()));
+    #[cfg(feature = "diagnostics")]
+    holders::waited_for(holder, began.elapsed());
+    g
+}
+
+/// Diagnostics: who the waits for [`GUARDS`] were behind. Each wait is
+/// given to the place in this file that last took the lock alone (the
+/// holder when the wait began, as far as one can tell without timing the
+/// holds themselves: a wait behind shared holders is given to the last one
+/// alone all the same), for the log's line of the write trackers' locks.
+#[cfg(feature = "diagnostics")]
+mod holders {
+    use std::panic::Location;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicPtr, Ordering};
+
+    static HOLDER: AtomicPtr<Location<'static>> = AtomicPtr::new(std::ptr::null_mut());
+
+    /// By holder's place: waits behind it and their nanoseconds.
+    static BEHIND: Mutex<Vec<(&'static Location<'static>, u64, u64)>> = Mutex::new(Vec::new());
+
+    pub(super) fn held_by(at: &'static Location<'static>) {
+        HOLDER.store(std::ptr::from_ref(at).cast_mut(), Ordering::Relaxed);
+    }
+
+    pub(super) fn holder() -> Option<&'static Location<'static>> {
+        let at = HOLDER.load(Ordering::Relaxed);
+        // SAFETY: only `held_by`'s `'static` locations are stored.
+        (!at.is_null()).then(|| unsafe { &*at })
+    }
+
+    pub(super) fn waited_for(holder: Option<&'static Location<'static>>, waited: std::time::Duration) {
+        let Some(holder) = holder else { return };
+        let mut behind = BEHIND.lock().unwrap_or_else(|e| e.into_inner());
+        let ns = waited.as_nanos() as u64;
+        match behind.iter_mut().find(|b| std::ptr::eq(b.0, holder)) {
+            Some(b) => {
+                b.1 += 1;
+                b.2 += ns;
+            }
+            None => behind.push((holder, 1, ns)),
+        }
+    }
+
+    /// The places most waited behind since the last call, per frame.
+    pub(super) fn line(frames: f64) -> String {
+        let mut behind = std::mem::take(&mut *BEHIND.lock().unwrap_or_else(|e| e.into_inner()));
+        behind.sort_unstable_by_key(|b| std::cmp::Reverse(b.2));
+        behind
+            .iter()
+            .take(6)
+            .map(|(at, n, ns)| format!("line {} {:.1}x {:.2} ms", at.line(), *n as f64 / frames, *ns as f64 / 1e6 / frames))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 /// The 4 KiB pages of title memory that what shaders wrote was put into,
@@ -4980,6 +5060,7 @@ fn forget_views(first: usize, last: usize) {
 
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
+#[track_caller]
 fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'static, Guards> {
     // A placed texture there arrives, goes or changes with no descriptor
     // written.

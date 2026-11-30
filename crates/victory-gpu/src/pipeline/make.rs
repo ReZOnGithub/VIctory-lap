@@ -43,6 +43,67 @@ pub(crate) struct Pending {
     used: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
+    /// A program that shades the hits of the title's rays ([`rt_resolve`]).
+    rt_resolve: bool,
+}
+
+/// The name the title's ray-hit shading programs carry in their containers.
+const RT_RESOLVE: &[u8] = b"CS_RaytracingResolve";
+
+/// Whether one of `shaders` is a program that shades the hits of the title's
+/// rays (`CS_RaytracingResolve`, by the name in its container).
+fn rt_resolve(shaders: &[Arc<Shader>]) -> bool {
+    shaders
+        .iter()
+        .any(|s| s.stage == "compute" && s.container.windows(RT_RESOLVE.len()).any(|w| w == RT_RESOLVE))
+}
+
+/// Whether the ray-hit shading programs ([`rt_resolve`]) are left out
+/// (`VICTORY_RT_RESOLVE_SKIP=1`; off unless set), and only while the title's
+/// ray-tracing structures are not built (`VICTORY_BVH_BUILDER` not `1`).
+/// In the title, dropping their dispatches measured -0.18 +-0.17 ms at the
+/// boat (A/B run ab_g65) and -1.15 +-1.78, -0.18 +-1.37, +0.29 +-1.54 and
+/// +1.08 +-1.16 ms in heavy scenes (play4, abj1, abj2, abj3): nothing to
+/// tell from noise, and a captured frame of the skip run showed blocky
+/// clouds once (not yet traced to it), so it is not the default. Without the structures no ray
+/// hits anything, and the programs shade nothing that is shown: at the boat
+/// 482 of them are translated and 310 dispatched, 368 commands a frame on the
+/// card, and a captured frame replayed without them takes 0.58 ms less with
+/// the same bytes presented (26.96 against 27.55 ms, 12 loops each). Their
+/// draws are dropped as those of any pipeline without a host pipeline, and
+/// they are never made. From Pavl3000/cgbj-fork (pipeline/make.rs
+/// `left_out`).
+fn rt_resolve_left_out() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        !builder && std::env::var_os("VICTORY_RT_RESOLVE_SKIP").is_some_and(|v| v == "1")
+    })
+}
+
+/// Pipelines left out at their creation ([`rt_resolve_left_out`]).
+static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// Pipelines left out so far ([`rt_resolve_left_out`]), for the log.
+pub(crate) fn left_out() -> u64 {
+    LEFT_OUT.load(Ordering::Relaxed)
+}
+
+/// Diagnostics: the A/B switch `VICTORY_RT_RESOLVE_SKIP`'s number, if an
+/// A/B run names it. Then the ray-hit shading programs are made as before
+/// and their dispatches are dropped only in the phases it is on
+/// ([`dropped_now`]), so that one run compares both.
+#[cfg(feature = "diagnostics")]
+fn rt_resolve_bit() -> Option<u32> {
+    static BIT: OnceLock<Option<u32>> = OnceLock::new();
+    *BIT.get_or_init(|| crate::ab::bit("VICTORY_RT_RESOLVE_SKIP"))
+}
+
+/// Diagnostics: whether a draw or dispatch of `p` is dropped now (the A/B
+/// switch of [`rt_resolve_bit`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn dropped_now(p: &Pending) -> bool {
+    p.rt_resolve && rt_resolve_bit().is_some_and(crate::ab::on)
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -59,7 +120,8 @@ impl Pending {
             key.update(s.hash.as_bytes());
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
-        Pending {
+        let rt_resolve = rt_resolve(&shaders);
+        let pending = Pending {
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
             shaders,
             graphics,
@@ -68,7 +130,18 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            rt_resolve,
+        };
+        #[cfg(feature = "diagnostics")]
+        let compared = rt_resolve_bit().is_some();
+        #[cfg(not(feature = "diagnostics"))]
+        let compared = false;
+        if rt_resolve && !compared && rt_resolve_left_out() {
+            // Made as nothing: every draw of it is dropped at once.
+            let _ = pending.made.set(None);
+            LEFT_OUT.fetch_add(1, Ordering::Relaxed);
         }
+        pending
     }
 
     pub(super) fn key(&self) -> &str {
@@ -327,6 +400,9 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
     match p.made.get() {
         Some(Some(_)) => None,
         None => Some("being made".into()),
+        Some(None) if p.rt_resolve && rt_resolve_left_out() => {
+            Some("left out: shades ray hits, and no ray-tracing structure is built".into())
+        }
         Some(None) => {
             let failed: Vec<String> = p
                 .shaders
@@ -413,7 +489,7 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it).
 pub(crate) fn early(p: &Arc<Pending>) {
-    if !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
+    if !p.shaders.is_empty() && p.made.get().is_none() && super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, EARLY);
     }

@@ -197,6 +197,8 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
             }
             let index = (first + i) as u32;
             n += 1;
+            #[cfg(feature = "diagnostics")]
+            crate::counts::add(&crate::draw::HEAP_PLACES[0][(index as usize >> 16).min(crate::draw::TABLE_PLACE_BUCKETS - 1)], 1);
             match runs.last_mut() {
                 Some((at, len)) if *at + *len == index => *len += 1,
                 _ => runs.push((index, 1)),

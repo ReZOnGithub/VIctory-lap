@@ -1826,6 +1826,10 @@ fn workers() -> &'static Workers {
     STARTED.call_once(|| {
         for i in 0..wide_threads() {
             let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
+                // (Above normal by `VICTORY_BOOST`'s levels. At normal they
+                // cost the frame 1.16 +-0.24 and 0.60 +-0.32 ms at the median
+                // at the boat, A/B runs ab_g62 and ab_g63: the submitting
+                // thread stands 14 % of its submissions waiting for them.)
                 crate::cores::keep_helper_on_fast_cores("victory-wide");
                 let workers = WORKERS.get().expect("made above");
                 loop {

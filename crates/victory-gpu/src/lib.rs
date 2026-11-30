@@ -17,6 +17,7 @@
 
 #[cfg(windows)]
 mod ambient;
+mod counts;
 #[cfg(windows)]
 mod lightprobe;
 #[cfg(windows)]

@@ -312,6 +312,11 @@ fn swap_reset(this: This) -> bool {
         std::thread::Builder::new()
             .name("victory-list-reset".into())
             .spawn(move || {
+                // Below normal (`VICTORY_LOW_CHORES=1`, off unless set;
+                // A/B-able): 14.5 ms a frame of resets nothing waits for, on
+                // a processor the frame's threads want (timeline tl_dlss).
+                // Measured: +1.27 +-0.34 ms, worse (A/B run ab_g63): left off.
+                crate::cores::lower_if("VICTORY_LOW_CHORES");
                 for Sent(host) in rx {
                     host.reset();
                     let bytes = host.scratch_kept();

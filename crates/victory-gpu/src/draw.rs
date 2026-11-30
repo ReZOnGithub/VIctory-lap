@@ -3508,6 +3508,8 @@ impl State {
                 // next draw that reads the texture through a table stage,
                 // detile and upload all of it once more.
                 HEAP_TEXTURES_TABLED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                crate::counts::add(&HEAP_PLACES[1][(index as usize >> 16).min(TABLE_PLACE_BUCKETS - 1)], 1);
                 host.texture_slot_done(index, write, again);
                 continue;
             }
@@ -3530,6 +3532,8 @@ impl State {
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            crate::counts::add(&HEAP_PLACES[1][(index as usize >> 16).min(TABLE_PLACE_BUCKETS - 1)], 1);
             match memory {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
@@ -4188,7 +4192,7 @@ impl State {
             let known = key.and_then(|key| self.entry_ready.get(&key).copied()).filter(|known| known.0 == list.epoch());
             #[cfg(feature = "diagnostics")]
             if key.is_some() {
-                ENTRY_ONCE[usize::from(known.is_some())].fetch_add(1, Ordering::Relaxed);
+                crate::counts::add(&ENTRY_ONCE[usize::from(known.is_some())], 1);
             }
             match (key, known) {
                 (_, Some((_, depth))) => {
@@ -4276,7 +4280,7 @@ impl State {
                 && made_at == writes
             {
                 #[cfg(feature = "diagnostics")]
-                APART[2].fetch_add(1, Ordering::Relaxed);
+                crate::counts::add(&APART[2], 1);
                 return index;
             }
             let Some(index) = host.dynamic(1) else {
@@ -4286,7 +4290,7 @@ impl State {
             constant_slot(list, heap, host, address, size, index);
             self.table_cbv_slots.insert(key, (index, writes));
             #[cfg(feature = "diagnostics")]
-            APART[1].fetch_add(1, Ordering::Relaxed);
+            crate::counts::add(&APART[1], 1);
             return index;
         }
         let Some(index) = host.dynamic(1) else {
@@ -4306,7 +4310,7 @@ impl State {
             }
         }
         #[cfg(feature = "diagnostics")]
-        APART[1].fetch_add(1, Ordering::Relaxed);
+        crate::counts::add(&APART[1], 1);
         index
     }
 
@@ -4356,7 +4360,7 @@ impl State {
             let needs_snapshot = if in_place {
                 let past = past();
                 #[cfg(feature = "diagnostics")]
-                APART[if past { 6 } else { 0 }].fetch_add(1, Ordering::Relaxed);
+                crate::counts::add(&APART[if past { 6 } else { 0 }], 1);
                 past
             } else {
                 #[cfg(feature = "diagnostics")]
@@ -4368,12 +4372,25 @@ impl State {
                     } else {
                         5
                     };
-                    APART[why].fetch_add(1, Ordering::Relaxed);
+                    crate::counts::add(&APART[why], 1);
                 }
                 group.has_cbv || past()
             };
             if needs_snapshot {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+            }
+            // Diagnostics: where in the title's heap the table lies, by 64 Ki
+            // slots: read in place, made afresh past the host heap, made
+            // afresh for other reasons ([`TABLE_PLACES`]).
+            #[cfg(feature = "diagnostics")]
+            if let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot))
+                && let Some(heap) = self.heap_of(table)
+                && !heap.samplers()
+                && let Some(index) = heap.index(table)
+            {
+                let what = if !needs_snapshot { 0 } else if in_place || !group.has_cbv { 1 } else { 2 };
+                let bucket = (index as usize >> 16).min(TABLE_PLACE_BUCKETS - 1);
+                crate::counts::add(&TABLE_PLACES[what][bucket], 1);
             }
         }
         // What the tables read in place hold, for this reader: brought up to
@@ -4417,11 +4434,11 @@ impl State {
         let direct_known = direct_seen.filter(|known| known.0 == list.epoch());
         #[cfg(feature = "diagnostics")]
         if direct_key.is_some() {
-            DIRECT_ONCE[usize::from(direct_known.is_some())].fetch_add(1, Ordering::Relaxed);
+            crate::counts::add(&DIRECT_ONCE[usize::from(direct_known.is_some())], 1);
             // (Looked through although the same tables were seen: only the
             // list's epoch had moved.)
             if direct_known.is_none() && direct_seen.is_some() {
-                DIRECT_ONCE[2].fetch_add(1, Ordering::Relaxed);
+                crate::counts::add(&DIRECT_ONCE[2], 1);
             }
         }
         if let Some((_, depth)) = direct_known {
@@ -4563,7 +4580,7 @@ impl State {
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 let first = known.first;
                 #[cfg(feature = "diagnostics")]
-                TABLE_HITS.fetch_add(1, Ordering::Relaxed);
+                crate::counts::add(&TABLE_HITS, 1);
                 // Another table of the same records: its own slots are a
                 // table's too (as where it is made, below).
                 if table_by_content()
@@ -4666,7 +4683,7 @@ impl State {
                                 TABLE_HITS.swap(0, Ordering::Relaxed) as f64 / f,
                                 if table_by_content() { "on" } else { "off" },
                                 template_text(f),
-                                apart_text(f)
+                                format!("{}; {}", apart_text(f), table_places_line(f))
                             );
                             kept_line(f);
                             *g = Some((std::time::Instant::now(), frame));
@@ -4699,7 +4716,7 @@ impl State {
                         TABLE_HITS.swap(0, Ordering::Relaxed) as f64 / f,
                         if table_by_content() { "on" } else { "off" },
                         template_text(f),
-                        apart_text(f)
+                        format!("{}; {}", apart_text(f), table_places_line(f))
                     );
                     kept_line(f);
                     g.2 = [0; 4];
@@ -4824,9 +4841,9 @@ impl State {
             }
             #[cfg(feature = "diagnostics")]
             if skipped[0] > 0 {
-                CBV_SKIPPED[0].fetch_add(1, Ordering::Relaxed);
-                CBV_SKIPPED[1].fetch_add(skipped[0], Ordering::Relaxed);
-                CBV_SKIPPED[2].fetch_add(skipped[1], Ordering::Relaxed);
+                crate::counts::add(&CBV_SKIPPED[0], 1);
+                crate::counts::add(&CBV_SKIPPED[1], skipped[0]);
+                crate::counts::add(&CBV_SKIPPED[2], skipped[1]);
             }
             if let (Some(slots), Some(generation), Some(key)) = (build, generation, template_key) {
                 let depth = TESTED_DEPTH.get().1;
@@ -5785,6 +5802,54 @@ fn slot_afresh(
         }
     }
     None
+}
+
+/// Buckets of 64 Ki title heap slots of [`TABLE_PLACES`].
+#[cfg(feature = "diagnostics")]
+pub(crate) const TABLE_PLACE_BUCKETS: usize = 24;
+
+/// Diagnostics: by the same buckets, slots of the title's view heap marked
+/// written (renderer port 2, title stores and our own calls), and textures
+/// picked by index from the heap (the heap texture pass).
+#[cfg(feature = "diagnostics")]
+pub(crate) static HEAP_PLACES: [[AtomicU64; TABLE_PLACE_BUCKETS]; 2] =
+    [const { [const { AtomicU64::new(0) }; TABLE_PLACE_BUCKETS] }; 2];
+
+/// Diagnostics: tables bound, by where in the title's view heap they lie
+/// (buckets of 64 Ki slots) and what was done: read in place, made afresh
+/// because they reach past the host heap, made afresh for another reason.
+#[cfg(feature = "diagnostics")]
+static TABLE_PLACES: [[AtomicU64; TABLE_PLACE_BUCKETS]; 3] =
+    [const { [const { AtomicU64::new(0) }; TABLE_PLACE_BUCKETS] }; 3];
+
+/// For the log: [`TABLE_PLACES`] per frame, the buckets that have any.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn table_places_line(f: f64) -> String {
+    let names = ["in place", "past the heap", "afresh otherwise"];
+    let mut out = Vec::new();
+    for (what, row) in TABLE_PLACES.iter().enumerate() {
+        let cells: Vec<String> = row
+            .iter()
+            .enumerate()
+            .filter_map(|(b, n)| {
+                let n = n.swap(0, Ordering::Relaxed) as f64 / f;
+                (n >= 1.0).then(|| format!("{}K:{n:.0}", b * 64))
+            })
+            .collect();
+        out.push(format!("{} [{}]", names[what], cells.join(" ")));
+    }
+    for (what, row) in HEAP_PLACES.iter().enumerate() {
+        let cells: Vec<String> = row
+            .iter()
+            .enumerate()
+            .filter_map(|(b, n)| {
+                let n = n.swap(0, Ordering::Relaxed) as f64 / f;
+                (n >= 1.0).then(|| format!("{}K:{n:.0}", b * 64))
+            })
+            .collect();
+        out.push(format!("{} [{}]", ["slots marked written", "textures picked by index"][what], cells.join(" ")));
+    }
+    format!("tables by title heap slot per frame: {}", out.join("; "))
 }
 
 /// For the "tables made afresh" line (`VICTORY_TABLE_CBV_APART=1`, see

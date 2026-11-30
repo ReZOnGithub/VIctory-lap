@@ -362,6 +362,33 @@ fn ask(what: &str, from: u32) {
 /// (timeline n4: sixteen processors and more threads than that wanting one,
 /// those above normal first).
 pub(crate) fn boost_by(switch: &'static str) {
+    set_by(switch, 1, 0, true);
+}
+
+/// The calling thread below normal while `switch` is on (`=1`; off unless
+/// set; in an A/B run that names it, as its phase says): for threads whose
+/// work nothing in a frame waits for, so that the processors they take go
+/// to those it does wait for first.
+pub(crate) fn lower_if(switch: &'static str) {
+    set_by(switch, -1, 0, false);
+}
+
+/// A thread [`keep_on_fast_cores`] or [`keep_helper_on_fast_cores`] put
+/// above normal (`VICTORY_BOOST`'s levels) at normal while `switch` is on
+/// (`=1`; off unless set; in an A/B run that names it, as its phase says).
+/// Call it after those. For threads whose work the frame does not wait for
+/// (the delay probes, A/B runs ab_g35..g37): above normal they take
+/// processors from the title's threads and the translating ones, which it
+/// does wait for.
+pub(crate) fn normal_if(switch: &'static str) {
+    set_by(switch, 0, 1, false);
+}
+
+/// The calling thread at `on` while `switch` is on, at `off` while it is
+/// off in an A/B run's phases (outside A/B runs an off switch leaves the
+/// priority as it is). Unset, it is on if `usual`; `0` is off, anything
+/// else on.
+fn set_by(switch: &'static str, priority: i32, off: i32, usual: bool) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
     #[cfg(feature = "diagnostics")]
     if crate::ab::bit(switch).is_some() {
@@ -369,16 +396,20 @@ pub(crate) fn boost_by(switch: &'static str) {
         // SAFETY: our own thread; the handle stays open.
         let thread = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
         if !thread.is_null() {
-            SWITCHED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, switch));
+            SWITCHED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, switch, priority, off));
         }
         let on = crate::ab::pick(switch) == Some(true);
         // SAFETY: the calling thread's own priority.
-        unsafe { SetThreadPriority(GetCurrentThread(), i32::from(on)) };
+        unsafe { SetThreadPriority(GetCurrentThread(), if on { priority } else { off }) };
         return;
     }
-    if std::env::var_os(switch).is_none_or(|v| v != "0") {
+    let on = match std::env::var_os(switch) {
+        None => usual,
+        Some(v) => v != "0",
+    };
+    if on {
         // SAFETY: the calling thread's own priority.
-        unsafe { SetThreadPriority(GetCurrentThread(), 1) };
+        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
     }
 }
 
@@ -680,7 +711,7 @@ fn changed_ever() -> bool {
 /// Diagnostics: the threads of [`boost_by`] whose switch changes while the
 /// title runs.
 #[cfg(feature = "diagnostics")]
-static SWITCHED: std::sync::Mutex<Vec<(usize, &'static str)>> = std::sync::Mutex::new(Vec::new());
+static SWITCHED: std::sync::Mutex<Vec<(usize, &'static str, i32, i32)>> = std::sync::Mutex::new(Vec::new());
 
 /// Diagnostics: threads that use processors for nothing while `VICTORY_BURN`
 /// is on in an A/B run (`VICTORY_AB=<s>,VICTORY_BURN`), to measure what the
@@ -754,15 +785,16 @@ pub(crate) fn settle_switched() {
         return;
     }
     let mut now = 0u64;
-    for (n, &(_, switch)) in threads.iter().enumerate().take(64) {
+    for (n, &(_, switch, _, _)) in threads.iter().enumerate().take(64) {
         now |= u64::from(crate::ab::pick(switch) == Some(true)) << n;
     }
     if WAS.swap(now, std::sync::atomic::Ordering::Relaxed) == now {
         return;
     }
-    for &(thread, switch) in threads.iter() {
+    for &(thread, switch, priority, off) in threads.iter() {
+        let on = crate::ab::pick(switch) == Some(true);
         // SAFETY: a handle kept open.
-        unsafe { SetThreadPriority(thread as _, i32::from(crate::ab::pick(switch) == Some(true))) };
+        unsafe { SetThreadPriority(thread as _, if on { priority } else { off }) };
     }
 }
 

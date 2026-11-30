@@ -465,9 +465,25 @@ pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
 /// beside the title, 2026-11-27). A frame at the title's boat mission has
 /// 22,700 such copies, 82 MB, a third of what the threads that share a
 /// submission's copies did (run bop3).
+///
+/// In an A/B run that names it (diagnostics builds), it follows the phase:
+/// the copies of the submitting thread's refreshes (`host::copy_mapped`) were
+/// 5 % of its time at the boat (profile pbusy, 2026-11-29), with that thread
+/// the frame's longest chain. Measured at 29 fps: -0.16 +-0.24 ms, then
+/// +0.92 +-0.32 (A/B runs ab_g62, ab_g63): left off.
 fn copy_wide() -> bool {
+    static AVX: OnceLock<bool> = OnceLock::new();
+    #[cfg(feature = "diagnostics")]
+    {
+        static BIT: OnceLock<Option<u32>> = OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_COPY_WIDE")) {
+            return crate::ab::on(bit) && *AVX.get_or_init(|| std::is_x86_feature_detected!("avx"));
+        }
+    }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_WIDE").is_some_and(|v| v == "1") && std::is_x86_feature_detected!("avx"))
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_COPY_WIDE").is_some_and(|v| v == "1") && *AVX.get_or_init(|| std::is_x86_feature_detected!("avx"))
+    })
 }
 
 /// For the fault handler: where a fault at instruction `at` is to go on, if
