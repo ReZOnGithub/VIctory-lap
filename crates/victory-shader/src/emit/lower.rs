@@ -1481,6 +1481,18 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
 /// a wave-wide result as data for the whole console wave (a tile's maximum,
 /// say, with one wave per thread group) gets its half's result. It is used
 /// only for programs that do not translate otherwise.
+/// Whether `v_mul_legacy_f32` and the like are a plain product wherever no
+/// factor can be an infinity or no number where the other is 0, and one
+/// comparison where it can, on every host (`VICTORY_LEGACY_LEAN=1`; off
+/// unless set): the same values but the sign of a zero. On AMD it is part of
+/// [`super::rdna_float`]; the general form is two comparisons, an or and a
+/// select for every product (835 in the heavy scene's costliest program,
+/// `660814153af43185`).
+fn legacy_lean() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LEGACY_LEAN").is_some_and(|v| v == "1"))
+}
+
 pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
     let was = LOCAL_WAVES.replace(true);
     let r = f();
@@ -4531,7 +4543,7 @@ impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
-        if host_rdna() & super::rdna::LEGACY != 0 {
+        if host_rdna() & super::rdna::LEGACY != 0 || legacy_lean() {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
             let zero = self.s.m.f32(0);
             // A product is not 0 only where one factor is 0 and the other an

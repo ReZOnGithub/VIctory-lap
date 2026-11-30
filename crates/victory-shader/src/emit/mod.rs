@@ -410,6 +410,16 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
+/// Diagnostics (the replay tool's `--retranslate` with
+/// `VICTORY_WAVE_FORCE_LOCAL`): [`translate`] with each host wave of a console
+/// wave64 program run as a wave of its own, every mask and lane read per host
+/// wave. Approximate where the program's cross-lane work spans both halves:
+/// for measuring what the exchange between them costs on the card, not for
+/// running the title.
+pub fn translate_local_waves(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_local_waves_any(|| translate(container))
+}
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c

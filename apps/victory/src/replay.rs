@@ -491,7 +491,13 @@ fn retranslate(
             s.spawn(|| {
                 while let Some((stage, hash)) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let Ok(bytes) = std::fs::read(kept.join(format!("{hash}.cdxil"))) else { continue };
-                    match victory_shader::emit::translate(&bytes) {
+                    let local = std::env::var("VICTORY_WAVE_FORCE_LOCAL").is_ok_and(|v| v.split(',').any(|h| h.trim() == hash.as_str()));
+                    let translated = if local {
+                        victory_shader::emit::translate_local_waves(&bytes)
+                    } else {
+                        victory_shader::emit::translate(&bytes)
+                    };
+                    match translated {
                         Ok(t) => {
                             if std::fs::write(into.join(format!("{hash}.dxil")), &t.dxil).is_ok() {
                                 done.fetch_add(1, Ordering::Relaxed);

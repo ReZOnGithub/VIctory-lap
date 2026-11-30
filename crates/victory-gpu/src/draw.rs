@@ -3043,6 +3043,11 @@ impl State {
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
     ) {
+        // Diagnostics: a known delay here in A/B phases that name
+        // `VICTORY_PROBE_HEAP_TEXTURES` says whether this pass is on the frame's
+        // path (redesign plan step 9).
+        #[cfg(feature = "diagnostics")]
+        crate::cores::probe("VICTORY_PROBE_HEAP_TEXTURES", 5000);
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
             return;
