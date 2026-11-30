@@ -85,6 +85,13 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             cost = record[0] * record[1];
         } else if (kind == 2) {
             uint3 g = uint3(record[0], record[1], record[2]);
+            if (g.x > NOTE_OVER) {
+                // Diagnostics: the most groups a dispatch asked for beyond
+                // what runs, told with the top bit set in the word of the
+                // largest cost (the frame line takes them apart).
+                uint told_over;
+                budget.InterlockedMax(16, 0x80000000u | min(g.x, 0x7fffffffu), told_over);
+            }
             g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
             if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
                 g = uint3(0, 0, 0);

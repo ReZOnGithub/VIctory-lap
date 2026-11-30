@@ -117,6 +117,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         draw_counts = uint2(count, instances);
     } else if (active && kind == 2) {
         uint3 g = src_args.Load3(src_at);
+        if (g.x > NOTE_OVER) {
+            // Diagnostics, as the batch clamp tells it.
+            uint told_over;
+            budget.InterlockedMax(16, 0x80000000u | min(g.x, 0x7fffffffu), told_over);
+        }
         // Up to WIDEST groups in x run as asked (`widest`).
         g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
         // x * y fits 32 bits where it is looked at; the whole count may not.
@@ -306,7 +311,12 @@ fn rest() -> u32 {
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let widest = widest(amd(device));
+    // Diagnostics: dispatches of more groups in x than this are told in the
+    // frame line (`VICTORY_DISPATCH_NOTE_OVER`; those that are cut, unless
+    // set).
+    let note = std::env::var("VICTORY_DISPATCH_NOTE_OVER").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(widest);
+    let source = &format!("#define WIDEST {widest}u\n#define NOTE_OVER {note}u\n#define REST {}\n{source}", rest());
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.

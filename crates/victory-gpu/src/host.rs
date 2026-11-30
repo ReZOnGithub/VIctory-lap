@@ -12595,6 +12595,16 @@ impl Meter {
             let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
             let refused = BUDGET_NOTES[0].swap(0, Ordering::Relaxed) as f64 / frames;
             let biggest = BUDGET_NOTES[1].swap(0, Ordering::Relaxed);
+            // (Top bit: a dispatch asked for more groups than run, the rest
+            // of the word how many.)
+            if biggest & (1 << 31) != 0 {
+                tracing::info!(
+                    "indirect dispatches: one asked for {} groups in x, more than run ({} at most): its count is no count of the title's or a pass that fills it did not run",
+                    biggest & 0x7fff_ffff,
+                    65_535
+                );
+            }
+            let biggest = if biggest & (1 << 31) != 0 { 0 } else { biggest };
             tracing::info!(
                 "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
             );
