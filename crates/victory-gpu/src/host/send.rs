@@ -30,9 +30,29 @@ pub(super) fn own() -> bool {
 /// Runs up to this many bytes go as pairs.
 const SHORT: usize = 256;
 
+/// Runs up to this many bytes go as pairs with `VICTORY_SEND_SHORT=1` (in an
+/// A/B run that names it, as its phase says): a heavy frame (Jason's house,
+/// replay listing of capture rec_jason) sent 789 runs as copies, 2.6 ms of
+/// the card's copy commands, 633 of them of 2 KiB or less (0.42 MB).
+/// Measured there (A/B run abj13): +0.59 +-0.89 ms, -0.12 +-1.15 mean: off.
+const SHORT_LONG: usize = 2048;
+
+/// The longest run that goes as pairs ([`SHORT`], or [`SHORT_LONG`]).
+fn short_most() -> usize {
+    #[cfg(feature = "diagnostics")]
+    {
+        static BIT: OnceLock<Option<u32>> = OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_SEND_SHORT")) {
+            return if crate::ab::on(bit) { SHORT_LONG } else { SHORT };
+        }
+    }
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| if std::env::var_os("VICTORY_SEND_SHORT").is_some_and(|v| v == "1") { SHORT_LONG } else { SHORT })
+}
+
 /// Whether a run of `len` bytes at offset `at` of a copy goes as pairs.
 fn short(at: usize, len: usize) -> bool {
-    len <= SHORT && at.is_multiple_of(4) && len.is_multiple_of(4)
+    len <= short_most() && at.is_multiple_of(4) && len.is_multiple_of(4)
 }
 
 /// Whether a run of `len` bytes at offset `at` of a copy in the card's memory
@@ -283,7 +303,9 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     pass(host)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
-    let short = |&(a, b): &(usize, usize)| short(a, b - a);
+    // (The limit once for the whole take: its runs and pairs agree.)
+    let most = short_most();
+    let short = |&(a, b): &(usize, usize)| b - a <= most && a.is_multiple_of(4) && (b - a).is_multiple_of(4);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
     for (_, ranges) in dirty {
