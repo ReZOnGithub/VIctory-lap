@@ -599,6 +599,16 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
+/// How many workers: `VICTORY_DSTORAGE_WORKERS=n` (1 to 64), or one per
+/// logical processor. Fewer leaves more of the processors to the frame's
+/// threads while the title streams, but loading can take longer. (At
+/// Jason's house with the camera turning the sixteen of them used 1.07
+/// processors of the 12.9 the process had busy: thread census,
+/// 2026-11-30.) From DoubleGhosty/cool_fox (`dstorage.rs`, GPL-3.0).
+fn worker_count(asked: Option<usize>, processors: usize) -> usize {
+    asked.map_or(processors, |n| n.clamp(1, 64))
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -628,7 +638,10 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = worker_count(
+            std::env::var("VICTORY_DSTORAGE_WORKERS").ok().and_then(|v| v.trim().parse().ok()),
+            std::thread::available_parallelism().map_or(4, |n| n.get()),
+        );
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -1763,6 +1776,14 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn worker_count_follows_the_processors_and_the_switch() {
+        assert_eq!(super::worker_count(None, 24), 24);
+        assert_eq!(super::worker_count(Some(0), 24), 1);
+        assert_eq!(super::worker_count(Some(8), 24), 8);
+        assert_eq!(super::worker_count(Some(100), 24), 64);
+    }
+
     use std::os::windows::ffi::OsStrExt;
     use std::time::{Duration, Instant};
 
