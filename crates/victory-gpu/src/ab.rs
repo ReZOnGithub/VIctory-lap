@@ -53,6 +53,24 @@ struct Phase {
     drawn: u64,
     frames: Vec<f32>,
     draws: u64,
+    /// The process's processor time at the phase's start, in 100 ns, and
+    /// the frames since (all of them).
+    cpu: u64,
+    all: u64,
+}
+
+/// The processor time the process has used, user and kernel, in 100 ns.
+fn processor_time() -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut made, mut ended, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: four out structures of ours, the process's own handle.
+    if unsafe { GetProcessTimes(GetCurrentProcess(), &mut made, &mut ended, &mut kernel, &mut user) } == 0 {
+        return 0;
+    }
+    let of = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+    of(kernel) + of(user)
 }
 
 /// The frames' mean, median and nine tenths.
@@ -84,7 +102,10 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         drawn,
         frames: Vec::new(),
         draws: 0,
+        cpu: processor_time(),
+        all: 0,
     });
+    p.all += 1;
     if (now - p.began).as_secs_f64() > 1.0 {
         p.frames.push((now - p.last).as_secs_f32() * 1000.0);
         p.draws += drawn.saturating_sub(p.drawn);
@@ -108,8 +129,13 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     }
     let (mean, median, most) = summary(&mut p.frames);
     let on: Vec<&str> = asked.switches.iter().enumerate().filter(|(n, _)| was >> n & 1 != 0).map(|(_, s)| s.as_str()).collect();
+    // The processors' time the whole process used in the phase, a frame:
+    // what a change saves of it shows here before it shows in the frame.
+    let cpu = processor_time();
+    let cpu_ms = cpu.saturating_sub(p.cpu) as f64 / 10_000.0 / p.all.max(1) as f64;
+    (p.cpu, p.all) = (cpu, 0);
     tracing::info!(
-        "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame",
+        "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame, {cpu_ms:.1} ms of processors a frame",
         p.number,
         on.join(" "),
         p.frames.len(),

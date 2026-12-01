@@ -4678,6 +4678,10 @@ impl State {
             let template = template_key.as_ref().and_then(|key| {
                 crate::descriptor::host::template_find(key, &words, list.epoch(), templates == TemplateMode::Check)
             });
+            // (Diagnostics: what the making of tables costs the frame, by
+            // making each cost 10 us more in the phases that ask for it.)
+            #[cfg(feature = "diagnostics")]
+            crate::cores::probe("VICTORY_PROBE_TABLE", 10);
             let Some(first) = host.dynamic(n) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
