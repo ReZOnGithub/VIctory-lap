@@ -389,6 +389,31 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     made
 }
 
+/// Memory the card touches every frame (render targets, depth, unordered
+/// access): kept on the card before other memory when the system has to
+/// move some to the PC's (`ID3D12Device1::SetResidencyPriority`, high).
+/// All memory was normal priority, so over budget the system could move
+/// render targets as soon as textures. `VICTORY_RESIDENCY_PRIORITY=0`: not
+/// asked, as before. Counted ([`PRIORITIZED`]). From DoubleGhosty/cool_fox
+/// (GPL-3.0), which saw it on a 16 GB card at 13.5 GB in use against a
+/// budget of 12.7 to 14 GB; not measured here (this PC stays under its
+/// budget).
+pub(crate) fn keep_on_card(device: &ID3D12Device, object: &impl Interface) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY_PRIORITY").is_none_or(|v| v != "0")) {
+        return;
+    }
+    let (Ok(device), Ok(object)) = (device.cast::<ID3D12Device1>(), object.cast::<ID3D12Pageable>()) else {
+        return;
+    };
+    // SAFETY: a live resource of the device's; one object, one priority.
+    let set = unsafe { device.SetResidencyPriority(1, &Some(object), &D3D12_RESIDENCY_PRIORITY_HIGH) };
+    PRIORITIZED[usize::from(set.is_err())].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Memory asked to stay on the card ([`keep_on_card`]), and asks refused.
+pub(crate) static PRIORITIZED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Times, microseconds and the longest of [`resident`].
 static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
@@ -6923,11 +6948,26 @@ impl Host {
             fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory (VICTORY_RELAY=1)"));
         };
         if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
-            let size = total.next_multiple_of(16 << 20);
-            f.buffer = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+            // The old one, too small, is let go first: its memory may be
+            // what the new one needs (the last fetch on it was waited for).
+            f.buffer = None;
+            f.buffer = self.fetch_buffer(total);
         }
         let Some((buffer, data, _)) = f.buffer.clone() else {
-            fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
+            if !crate::fetchmem::on() {
+                fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
+            }
+            // Not fatal: the pieces stay as they were in title memory until
+            // a later fetch of them, and the sends so far are older than
+            // that fetch, as when there is nothing to fetch.
+            crate::fetchmem::skipped("relay", total, pieces.len());
+            let after = match f.queue.is_some() {
+                true => behind,
+                false => *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()),
+            };
+            crate::shadow::relay_fetched(after);
+            arm_checked();
+            return;
         };
         f.sent += 1;
         let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
@@ -7495,11 +7535,17 @@ impl Host {
         let mut written = vec![0usize; plan.ranges.len()];
         if !pieces.is_empty() {
             if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
-                let size = total.next_multiple_of(16 << 20);
-                work.fetched = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+                work.fetched = None;
+                work.fetched = self.fetch_buffer(total);
             }
             let Some((fetched, data, _)) = &work.fetched else {
-                fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
+                if !crate::fetchmem::on() {
+                    fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
+                }
+                // Not fatal: nothing is merged, and the pieces stay as they
+                // were in title memory until a later fetch of them.
+                crate::fetchmem::skipped("card back", total, pieces.len());
+                return;
             };
             let waiting = std::time::Instant::now();
             let (allocator, list) = &work.fetch;
@@ -13523,6 +13569,22 @@ impl Host {
     /// it is fast too) and shaders read and write: for host copies of title
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
+    /// A buffer to fetch `total` bytes into: the usual size (16 MiB steps)
+    /// while the PC has room, smaller ones when host memory pressure is on
+    /// or the system turns it down, and one more try of the least after a
+    /// moment (the card retires what it holds meanwhile). `None` only when
+    /// not even the least fits: the caller skips the fetch
+    /// (`crate::fetchmem::skipped`). The buffer, its mapping and its size.
+    fn fetch_buffer(&self, total: u64) -> Option<(ID3D12Resource, usize, u64)> {
+        crate::fetchmem::buffer(
+            total,
+            crate::residency::pressured(),
+            |size| self.shared_buffer(size),
+            || std::thread::sleep(std::time::Duration::from_millis(5)),
+        )
+        .map(|((buffer, data), size)| (buffer, data as usize, size))
+    }
+
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);

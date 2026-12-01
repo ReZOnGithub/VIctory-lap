@@ -208,6 +208,9 @@ struct Card {
     touched: std::sync::atomic::AtomicBool,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// Bytes charged to the room kept for large buffers ([`card_reserve`]),
+    /// given back when this side goes.
+    reserved_bytes: u64,
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -502,12 +505,86 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
     (size / PIECE as u64 + 2) * 16
 }
 
-/// A buffer of `size` bytes in the card's memory for a title buffer's
-/// copy, if the copy is to be there: [`cards`] is on, the size is within
-/// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
-/// host has what it takes (`Host::card_ready`).
-fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let there = card_room_for(size);
+/// Bytes of the room kept for large buffers ([`card_reserve`]) that the
+/// copies alive are charged to.
+static CARD_RESERVED: AtomicU64 = AtomicU64::new(0);
+/// Held while a copy is admitted to the card's memory or let go of, so
+/// that [`CARD_BYTES`] and [`CARD_RESERVED`] change together (never while
+/// the driver is called).
+static CARD_ADMISSION: Mutex<()> = Mutex::new(());
+
+/// Of the most bytes of copies in the card's memory (`most`,
+/// [`card_limits`]), what is kept for buffers of 16 MiB and more that come
+/// after the others were made: an eighth, at most 64 MiB; none of a quota
+/// too small to keep 16 MiB of.
+///
+/// From DoubleGhosty/cool_fox (`docs/buffer-admission-performance.md`,
+/// GPL-3.0): on a card of 8 GB with a quota of 512 MiB, thousands of copies
+/// of 1 to 4 KiB (each 64 KiB in the card's memory) filled the quota before
+/// a 20 MiB scratch buffer the title's upscaler reads and writes all frame
+/// came, which then stayed in the PC's memory: 348 ms a frame, 88 with it
+/// admitted. Not measured here: at Jason's house this PC's copies hold 1 GB
+/// of a quota of 3 GB and none is turned down (run abj22).
+fn card_reserve(most: u64) -> u64 {
+    let bytes = (most / 8).min(64 << 20) / 65536 * 65536;
+    if bytes >= 16 << 20 { bytes } else { 0 }
+}
+
+/// How many of the `size` bytes of a copy of a title buffer of `len` bytes
+/// are charged to the room kept for large buffers, with `used` bytes of
+/// copies alive, `reserved` of them charged so, and at most `most`; `None`:
+/// no room for it. A large copy takes the ordinary room first; a small one
+/// only that.
+fn card_reserved_bytes(size: u64, len: u64, used: u64, reserved: u64, most: u64) -> Option<u64> {
+    if size > most.saturating_sub(used) {
+        return None;
+    }
+    let ordinary_used = used.saturating_sub(reserved);
+    let ordinary_free = (most - card_reserve(most)).saturating_sub(ordinary_used);
+    let needed = size.saturating_sub(ordinary_free);
+    (needed == 0 || len >= 16 << 20).then_some(needed)
+}
+
+/// A copy's card side of `size` bytes, `reserved_bytes` of them charged to
+/// the room kept for large buffers, is gone.
+fn card_release(size: u64, reserved_bytes: u64) {
+    let _admission = CARD_ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+    CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    if reserved_bytes != 0 {
+        CARD_RESERVED.fetch_sub(reserved_bytes, Ordering::Relaxed);
+    }
+}
+
+/// Whether the least size of a copy that goes to the card's memory
+/// ([`card_limits`]) is asked of the title buffer's own bytes, not of the
+/// copy rounded up to 64 KiB: on cards whose budget is 9 GiB or less (cards
+/// of 8 GB, where cool_fox measured it, see [`card_reserve`]). A buffer of
+/// 1 KiB then stays in the PC's memory when the least is 64 KiB, and its
+/// 64 KiB of the card's memory are left to textures and large buffers. On
+/// cards with more the rounded size is asked as before, which with a least
+/// of 64 KiB is every title buffer: what this PC's numbers were measured
+/// with.
+fn card_least_by_length() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::host::host().and_then(|h| h.video_memory()).is_some_and(|[budget, ..]| budget <= 9 << 30)
+    })
+}
+
+/// Whether a copy of `size` bytes of a title buffer of `len` bytes may be in
+/// the card's memory at all, the least being `least` bytes and asked of the
+/// buffer's own bytes if `by_length` ([`card_least_by_length`]).
+fn card_size_eligible(size: u64, len: u64, least: u64, by_length: bool) -> bool {
+    (if by_length { len } else { size }) >= least && size < 1 << 30
+}
+
+/// A buffer of `size` bytes in the card's memory for the copy of a title
+/// buffer of `len` bytes, if the copy is to be there: [`cards`] is on, the
+/// size is within [`card_limits`] and below 1 GiB (the compare counts in 32
+/// bits), and the host has what it takes (`Host::card_ready`). With it, the
+/// bytes charged to the room kept for large buffers ([`card_reserve`]).
+fn card_for(size: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
+    let there = card_room_for(size, len);
     if there.is_some() || !card_all() || size >= 1 << 30 {
         return there;
     }
@@ -517,8 +594,9 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     let (buffer, _) = host.shared_buffer(size)?;
+    let _admission = CARD_ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
     CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
-    Some(buffer)
+    Some((buffer, 0))
 }
 
 /// Whether every title buffer's copy has two sides, however small
@@ -536,12 +614,12 @@ fn card_all() -> bool {
 }
 
 /// [`card_for`] in the card's own memory.
-fn card_room_for(size: u64) -> Option<ID3D12Resource> {
+fn card_room_for(size: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
     if !cards() {
         return None;
     }
     let (least, most) = card_limits();
-    if size < least || size >= 1 << 30 {
+    if !card_size_eligible(size, len, least, card_least_by_length()) {
         return None;
     }
     let host = host()?;
@@ -582,15 +660,23 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         }
         return None;
     }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
-        return None;
-    }
+    let reserved_bytes = {
+        let _admission = CARD_ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+        let live = CARD_BYTES[0].load(Ordering::Relaxed);
+        let kept = CARD_RESERVED.load(Ordering::Relaxed);
+        let reserved_bytes = card_reserved_bytes(size, len, live, kept, most)?;
+        CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
+        if reserved_bytes != 0 {
+            CARD_RESERVED.fetch_add(reserved_bytes, Ordering::Relaxed);
+        }
+        reserved_bytes
+    };
+    // (The driver is called without the admission's lock.)
     let buffer = host.uav_buffer(size);
     if buffer.is_none() {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        card_release(size, reserved_bytes);
     }
-    buffer
+    buffer.map(|buffer| (buffer, reserved_bytes))
 }
 
 /// The most bytes of windows outside buffers whose copies go to the card's
@@ -3323,7 +3409,7 @@ impl Drop for Shadow {
             if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
-                CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
+                card_release(card.size, card.reserved_bytes);
             }
             // (No list that used it is still to run: the submissions hold
             // their copies until they are done.)
@@ -5675,6 +5761,7 @@ impl Shadow {
                 sent: Mutex::default(),
                 touched: Default::default(),
                 size: len.next_multiple_of(PIECE as u64),
+                reserved_bytes: 0,
             });
         }
         let shadow = Arc::new(shadow);
@@ -6014,6 +6101,7 @@ mod land_tests {
             sent: Mutex::default(),
                 touched: Default::default(),
             size: len as u64,
+            reserved_bytes: 0,
         });
         Some(shadow)
     }
@@ -6684,8 +6772,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
-            Some(on_card) => {
+        #[allow(clippy::unnecessary_cast)]
+        let (buffer, card) = match card_for(size, len as u64) {
+            Some((on_card, reserved_bytes)) => {
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                 tracing::info!(
                     start = format_args!("{:#x}", key.0),
@@ -6699,6 +6788,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     sent: Mutex::default(),
                 touched: Default::default(),
                     size,
+                    reserved_bytes,
                 };
                 (on_card, Some(card))
             }
@@ -6936,6 +7026,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         sent: Mutex::default(),
         touched: Default::default(),
         size: len,
+        reserved_bytes: 0,
     });
     let shadow = Arc::new(shadow);
     carded_insert(&shadow);
@@ -7153,6 +7244,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 sent: Mutex::default(),
                 touched: Default::default(),
                 size: len,
+                reserved_bytes: 0,
             };
             (on_card, Some(card))
         }
@@ -7593,7 +7685,8 @@ mod exact_shard_tests {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
+        WINDOW, card_reserve, card_reserved_bytes, card_size_eligible, cover, default_card_limits_mb, grid, holder,
+        longest_tail, resolve_card_limits,
         tail_of, window_of, window_victims,
     };
 
@@ -7615,6 +7708,30 @@ mod window_tests {
         // Without dedupe both would be picked to reach a 40 MiB cap.
         let entries = [(1u64, 30 * M, 7usize), (2, 30 * M, 7), (3, 20 * M, 8)];
         assert_eq!(window_victims(&entries, 40 * M), vec![0]);
+    }
+
+    #[test]
+    fn large_buffers_have_room_kept_among_the_card_copies() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(card_reserve(512 * MB), 64 * MB);
+        assert_eq!(card_reserve(3072 * MB), 64 * MB);
+        assert_eq!(card_reserve(256 * MB), 32 * MB);
+        assert_eq!(card_reserve(64 * MB), 0, "a quota too small to keep 16 MiB of keeps none");
+        // Ordinary room first; a small copy never the kept room.
+        assert_eq!(card_reserved_bytes(448 * MB, 448 * MB, 0, 0, 512 * MB), Some(0));
+        assert_eq!(card_reserved_bytes(20 * MB, 20 * MB, 448 * MB, 0, 512 * MB), Some(20 * MB));
+        assert_eq!(card_reserved_bytes(MB, MB, 468 * MB, 20 * MB, 512 * MB), None);
+        assert_eq!(card_reserved_bytes(44 * MB, 44 * MB, 468 * MB, 20 * MB, 512 * MB), Some(44 * MB));
+        assert_eq!(card_reserved_bytes(16 * MB, 16 * MB, 512 * MB, 64 * MB, 512 * MB), None);
+        assert_eq!(card_reserved_bytes(500 * MB, 500 * MB, 0, 0, 512 * MB), Some(52 * MB));
+        assert_eq!(card_reserved_bytes(513 * MB, 513 * MB, 0, 0, 512 * MB), None);
+        assert_eq!(card_reserved_bytes(MB, MB, 0, 0, 0), None);
+        // The least size: of the buffer's own bytes on small cards, of the
+        // copy rounded up to 64 KiB on the others.
+        assert!(!card_size_eligible(64 << 10, 1 << 10, 64 << 10, true));
+        assert!(card_size_eligible(64 << 10, 1 << 10, 64 << 10, false));
+        assert!(card_size_eligible(64 << 10, 64 << 10, 64 << 10, true));
+        assert!(!card_size_eligible(1 << 30, 1 << 30, 64 << 10, false));
     }
 
     #[test]
