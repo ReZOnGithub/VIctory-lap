@@ -605,6 +605,12 @@ unsafe impl Send for Job {}
 /// Jason's house with the camera turning the sixteen of them used 1.07
 /// processors of the 12.9 the process had busy: thread census,
 /// 2026-11-30.) From DoubleGhosty/cool_fox (`dstorage.rs`, GPL-3.0).
+///
+/// Measured there by phases of one run (abj23, workers past the count
+/// standing by): 8 workers +0.57 +-1.95 ms a frame (median; mean +0.13
+/// +-2.35), 4 workers -0.07 +-1.70 (mean +0.01 +-2.04), against sixteen.
+/// No gain to be had from fewer, so the default stays one per logical
+/// processor, which loads fastest.
 fn worker_count(asked: Option<usize>, processors: usize) -> usize {
     asked.map_or(processors, |n| n.clamp(1, 64))
 }
