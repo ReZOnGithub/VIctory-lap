@@ -53,6 +53,13 @@ impl Coming {
         let _waiting = crate::timeline::span("a list's close waits for the heap's views");
         let helps = close_helps();
         let mut found = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // (Diagnostics, timing only, the picture is wrong: in the A/B phases
+        // that name the switch the close does not wait, and goes without
+        // what the pass has not found yet.)
+        #[cfg(feature = "diagnostics")]
+        if found.is_none() && crate::ab::pick("VICTORY_PROBE_NO_CLOSE_WAIT") == Some(true) {
+            return Vec::new();
+        }
         loop {
             if let Some(found) = found.take() {
                 WAITED.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);

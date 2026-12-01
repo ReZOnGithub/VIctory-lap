@@ -3160,16 +3160,33 @@ impl State {
         // records the frame, and making and staging 192 MB of textures took
         // 1.6-2.2 s of each of the world's first twenty frames (run 20).
         // The rest waits for the next frames, as it does past the bytes.
-        static SPAN_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let span = std::time::Duration::from_millis(*SPAN_MS.get_or_init(|| {
-            std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250)
-        }));
+        // How long, see [`stage_span`]; `VICTORY_TEXTURE_STAGE_MS=<n>` sets
+        // it as before (250 was the rule, three times that with a backlog).
+        static SPAN_MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let asked_ms = *SPAN_MS
+            .get_or_init(|| std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()));
+        // (Diagnostics: the old rule in the A/B phases that name the switch.)
+        #[cfg(feature = "diagnostics")]
+        let asked_ms = if crate::ab::pick("VICTORY_STAGE_OLD") == Some(true) { Some(250) } else { asked_ms };
         // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
-        // surfaces at 192 MB a frame) gets three times the bytes and the time until it
-        // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
+        // surfaces at 192 MB a frame) gets three times the bytes (and, where the time
+        // is set, the time) until it drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the
+        // plain budget.
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
-        let (per_frame, span) = if catchup && on_time >= 1024 { (per_frame * 3, span * 3) } else { (per_frame, span) };
+        let backlog = catchup && on_time >= 1024;
+        // The short time only once the world has been drawn for a while
+        // ([`world_settled`]): while it loads, and in its first frames, the
+        // pass has the time it always had.
+        let settled = world_settled(frame);
+        let span = match asked_ms {
+            None if settled => stage_span(census[1]),
+            asked => {
+                let ms = asked.unwrap_or(250);
+                std::time::Duration::from_millis(if backlog { ms * 3 } else { ms })
+            }
+        };
+        let per_frame = if backlog { per_frame * 3 } else { per_frame };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
         // (Not `most`: that is the longest wait between looks, used below.)
@@ -6577,6 +6594,74 @@ fn frame_ms(frame: u64, now: u64) -> u64 {
 
 /// Per-frame texture staging byte budget scaled from the adapter's local VRAM
 /// budget (`None` keeps the 192 MiB 12 GiB baseline).
+/// How long one pass over the textures picked by index
+/// ([`State::heap_textures`]) may take with `due` slots due: 6 ms, and a
+/// millisecond more for every 1,024 slots past 4,096, 40 ms at most.
+///
+/// The pass runs once a frame inside the translation of the first list that
+/// has a shader picking from the heap, and that list is among the first the
+/// frame submits. It was allowed 250 ms, and 750 with 1,024 slots due, which
+/// a turning camera has all the time (the title streams some 200 textures a
+/// frame in and out): at Jason's house, indoors, the pass took 30 to 65 ms
+/// of every frame, and the frame went with it (pass 28 ms, frame 70; pass
+/// 66 ms, frame 92; run abj26).
+///
+/// Held to 6 ms in the phases of one run (abj28, 93 phases): the frame
+/// -4.99 +-1.37 ms median and -9.92 +-1.65 mean of 65 and 72 (the long
+/// frames go: mean and median of those phases are a millisecond apart, of
+/// the others seven), the process's processors -59 +-18 ms a frame. What it
+/// costs: the queue then holds 4,000 to 6,000 due slots, the oldest written
+/// 15 to 18 frames before, against 500 to 1,000 and 8: a texture that
+/// streams in shows about half a second later while the camera turns. The
+/// slope lets a scene's first backlog (22,000 slots) have 23 ms a frame.
+/// The rule as it is, against the old one by phases of one run (abj31, 91
+/// phases; `VICTORY_STAGE_OLD` in `VICTORY_AB`): the old one +3.21 +-1.54 ms
+/// median, +6.97 +-1.76 mean, nine frames in ten under 134 ms against 103.
+///
+/// Only once the world has been drawn for a while ([`world_settled`]): in a
+/// run where the short time also held while the world loaded (abj29), the
+/// picture came up with its colours in coarse steps and stayed so, from the
+/// first frame of the world on. The title makes something of its picked
+/// textures once, as the world comes up, and they must be there then.
+fn stage_span(due: u64) -> std::time::Duration {
+    std::time::Duration::from_millis((6 + due.saturating_sub(4096) / 1024).min(40))
+}
+
+/// Whether the world has been drawn for [`SETTLED_FRAMES`] frames on end
+/// (frames of [`WORLD_DRAWS`] draws and more on average), asked once a frame by the
+/// pass over the textures picked by index ([`stage_span`]). Loading screens,
+/// menus and videos draw a few dozen things; they, and the world's first
+/// frames after them, are not settled.
+fn world_settled(frame: u64) -> bool {
+    // The frame last asked for, what had been drawn by then, and the frames
+    // of the world on end so far.
+    static LAST: std::sync::Mutex<(u64, u64, u64)> = std::sync::Mutex::new((0, 0, 0));
+    let drawn = DRAWN.load(Ordering::Relaxed);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    // (Judged over 16 frames and more at a time: the pass comes early in
+    // one frame's translation and late in another's, so what was drawn
+    // between two passes says little of one frame.)
+    let frames = frame.saturating_sub(last.0);
+    if frames >= 16 {
+        let (streak, _) = settle(last.2, frames, drawn.saturating_sub(last.1));
+        *last = (frame, drawn, streak);
+    }
+    last.2 >= SETTLED_FRAMES
+}
+
+/// Draws a frame from which it is one of the world.
+const WORLD_DRAWS: u64 = 2000;
+/// Frames of the world on end after which it has settled.
+const SETTLED_FRAMES: u64 = 120;
+
+/// The frames of the world on end after `frames` more frames in which
+/// `drawn` things were drawn, `streak` having come before; and whether
+/// those frames were the world's.
+fn settle(streak: u64, frames: u64, drawn: u64) -> (u64, bool) {
+    let world = drawn / frames.max(1) >= WORLD_DRAWS;
+    (if world { streak + frames } else { 0 }, world)
+}
+
 fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
@@ -6591,6 +6676,29 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    #[test]
+    fn the_world_settles_after_frames_of_it_on_end() {
+        use super::{SETTLED_FRAMES, settle};
+        // A loading screen: a few draws a frame.
+        assert_eq!(settle(0, 1, 40), (0, false));
+        // The world: its frames add up; a pass may be asked every other frame.
+        assert_eq!(settle(0, 1, 7000), (1, true));
+        assert_eq!(settle(50, 2, 14000), (52, true));
+        assert!(settle(SETTLED_FRAMES - 1, 1, 7000).0 >= SETTLED_FRAMES);
+        // A menu in between: from the start again.
+        assert_eq!(settle(500, 1, 12), (0, false));
+    }
+
+    #[test]
+    fn a_pass_over_picked_textures_is_short_and_longer_with_a_backlog() {
+        let ms = |due| super::stage_span(due).as_millis();
+        assert_eq!(ms(0), 6);
+        assert_eq!(ms(4096), 6);
+        assert_eq!(ms(4096 + 1024), 7);
+        assert_eq!(ms(22_000), 23);
+        assert_eq!(ms(1_000_000), 40);
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {
