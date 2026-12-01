@@ -1,5 +1,5 @@
 //! The title's waits for a counter the card's work moves, met when it moves
-//! (`VICTORY_FENCE_WAIT=1`; off by default; A/B-able).
+//! (on by default; `VICTORY_FENCE_WAIT=0`: slept for as before; A/B-able).
 //!
 //! The title waits for such counters (56 bits of a 64-bit value in memory,
 //! a fence's or one its lists write when they have run) in a routine of its
@@ -24,6 +24,18 @@
 //! before are waited for this way: a value only the title's processor
 //! writes is slept for as before. Every other call of `Sleep` is the
 //! system's, as it was.
+//!
+//! Measured by 7 s phases of one run each (2026-12-01, a remote session
+//! streaming the screen meanwhile, all processors busy): at the boat the
+//! frame -0.51 +-0.30 ms median and -0.53 +-0.22 mean (ab_g73); at Jason's
+//! house with the camera turning -0.57 +-1.16 median, -0.99 +-1.26 mean, and
+//! the process's processors -23 +-16 ms a frame (abj41: 16 to 24 waits a
+//! frame, 12 to 17 of them running out their millisecond, 20 to 28 ms a
+//! frame waited instead of spun). An earlier plain run at the boat (sm34)
+//! had looked worse, 23 to 26 frames a second against 29: not a comparison
+//! inside one run. Returning from `Sleep(0)` at once instead
+//! (`VICTORY_FENCE_SPIN`) is worse: +1.41 +-1.37 ms at Jason's house, the
+//! routine coming round 5,000 to 16,000 times a frame (abj40).
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -70,7 +82,7 @@ fn on() -> bool {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FENCE_WAIT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FENCE_WAIT").is_none_or(|v| v != "0"))
 }
 
 /// The title's `Sleep`: the caller's return address and its `rdi` and
@@ -93,16 +105,11 @@ unsafe extern "system" fn sleep(_ms: u32) {
 /// watching the value's cache line (`mwaitx`, with its short timeout) and
 /// keeps its processor, as on the console.
 ///
-/// Waiting on the address instead ([`on`]) was measured worse: 20 waits a
-/// frame, 14 of them running out their millisecond (the card's work not
-/// done yet), 22 ms a frame waited on that thread against 4.3 in the
-/// sleeps before, the frame rate 23 to 26 against 29 (run sm34). A thread
-/// that gives its processor away gets one back late with all sixteen busy.
-///
-/// This was measured no better: frame +0.17 +-0.23 ms (A/B run ab_g57), the
-/// routine coming round 42,000 times a frame on its processor. Both stay
-/// off: what the title loses in its `Sleep(0)` it loses to the other
-/// threads it shares the processors with, and they need them as much.
+/// Measured no better at the boat: frame +0.17 +-0.23 ms (A/B run ab_g57),
+/// the routine coming round 42,000 times a frame on its processor; and
+/// worse at Jason's house (+1.41 +-1.37 ms, abj40). Off: a thread that
+/// spins there keeps a processor from the threads whose work it waits for.
+/// Waiting on the address ([`on`]) is what is done.
 fn spin_on() -> bool {
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_FENCE_SPIN") {
