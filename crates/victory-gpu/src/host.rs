@@ -7291,9 +7291,16 @@ impl Host {
                     ));
                 }
                 // Diagnostics: a landing of flights begins 0.2 ms later in
-                // an A/B run's phases that name the switch.
+                // an A/B run's phases that name the switch
+                // (`VICTORY_PROBE_LAND_US=<n>`: that many microseconds).
                 #[cfg(feature = "diagnostics")]
-                crate::cores::probe("VICTORY_PROBE_LAND", 200);
+                {
+                    static US: OnceLock<u64> = OnceLock::new();
+                    let us = *US.get_or_init(|| {
+                        std::env::var("VICTORY_PROBE_LAND_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(200)
+                    });
+                    crate::cores::probe("VICTORY_PROBE_LAND", us);
+                }
                 // (The diagnostics' probe below wants to know of them too.)
                 if (backs_beside() || cfg!(feature = "diagnostics")) && !crate::lazy::on() {
                     let lists: Vec<usize> = flights
