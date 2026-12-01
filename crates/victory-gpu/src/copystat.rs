@@ -999,6 +999,12 @@ fn log_memory() {
         made[4],
         mb(made[5]),
     );
+    {
+        let [uploads, shared, uploads_held, shared_held] = crate::pool::small::memory();
+        tracing::info!(
+            "memory, small buffers in blocks (VICTORY_SMALL_BUFFER_POOL): {uploads} MB of blocks of upload buffers ({uploads_held} MB held by buffers), {shared} MB of blocks of shared buffers ({shared_held} MB held)"
+        );
+    }
     let (placed_hits, placed_misses) = crate::resource::placed_cache_counts();
     tracing::info!(
         "memory, placed textures: {} of them were asked for again with other filler words in their description          (one resource and host copy each since the filler left the key; VICTORY_PLACED_FILLER=1 keeps it; counted only for asks the per-thread cache missed); per-thread cache since the last line (VICTORY_PLACED_CACHE): {} hits, {} misses",
