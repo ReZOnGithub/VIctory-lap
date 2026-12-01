@@ -270,7 +270,9 @@ impl Role {
     fn of_name(name: &str) -> Option<Role> {
         if name.starts_with("victory-pipelines-") {
             Some(Role::Pipelines)
-        } else if name.starts_with("victory-wide-") {
+        } else if name.starts_with("victory-wide-") || name == "victory-aside" || name.starts_with("victory-views-") {
+            // (With them the thread of the heap's buffer pass and its
+            // helpers: a list's close waits for that pass.)
             Some(Role::Wide)
         } else if name == "victory-late-wait" || name == "victory-relay" {
             // (The thread that lands flights, beside the one that settles.)
