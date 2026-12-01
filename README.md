@@ -27,6 +27,11 @@ Built on:
   contributors, the original layer.
 - Ideas from [stellarr-studio/kelvaroq](https://github.com/stellarr-studio/kelvaroq)
   and [xcl-dev/xcl](https://github.com/xcl-dev/xcl).
+- Code from [ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy),
+  [DoubleGhosty/cool_fox](https://github.com/DoubleGhosty/cool_fox),
+  [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)
+  and [ZigZagBoi1/ScarlettPort](https://github.com/ZigZagBoi1/ScarlettPort)
+  (each named where it is used, in the source and the commit).
 
 The earlier VIctory-lap tree (built on victory-fork) is on the branch
 `victory-lap-v1`.
@@ -45,6 +50,7 @@ minutes; nobody else has verified them.
 | Main menu | Yes | 60 fps |
 | In-game | Yes | Played from the start through the prison opening and its cutscenes into the first boat mission |
 | Frame rate in-game | **30 fps on average** | Boat mission, open water, 3,500 draws a frame: a plain run averaged 30.5 fps (mean frame 32.8 ms, median 32.0, 62 % of frames at 33.3 ms or less, 90th percentile 39.5 ms; release build, default settings, 2026-11-30, run n20). Not yet steady: one frame in ten takes 40 ms or more |
+| Frame rate in heavy scenes | **About 14 fps** | Inside a house in the first chapter, 6,000 to 10,000 draws a frame, the camera turning all the time: median frame 67 to 70 ms, mean 71 to 74, over 12-minute runs (2026-12-01, runs abj24 to abj26); 17 to 20 fps standing still. Bound by the processor: the process keeps 12.4 of its 16 logical processors busy, and neither more nor fewer translating threads change the frame |
 | Frame rate in-game with DLSS frame generation (2x) | **43 to 44 fps shown** | Same scene: 21.5 to 22 frames rendered a second and as many generated (DLSS Quality, RTX 5070; Streamline reports 22 presents and 22 generated frames a second, status ok). Generated frames, not rendered ones |
 | Ray tracing (the title's own, `VICTORY_BVH_BUILDER=1`) | **Runs, 19 fps** | Same scene: run average 19.4 fps rendered, single readings 18.7 to 20.0; reflections of the bridge on the water and the shadows are there. Off by default |
 | 30 fps in-game, rendered | Not yet | 29 fps on average today, 30 at the median, at the boat mission. See "Where the frame time goes" below: on this processor the title's own threads take about 220 ms of CPU a frame before the layer adds its share |
