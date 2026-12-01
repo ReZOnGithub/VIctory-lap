@@ -4259,8 +4259,9 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
 
 /// Whether a small fill of upload memory, or copy of a title buffer, goes on without waiting for
 /// flights when the title itself wrote the memory since they were given it
-/// (`VICTORY_FILL_TITLE=1`), or only for the second reason below (`=2`); off
-/// by default.
+/// (`VICTORY_FILL_TITLE=1`), or only for the second reason below (`=2`, the
+/// default since copies at their place have the same rule,
+/// [`placed_is_titles`]; `=0`: every such step waits).
 ///
 /// Measured (`=2` against off, A/B by 10 s): with the title's threads
 /// submitting (run fills-ab3, standing) mean 88.8 ms a frame against 100.5;
@@ -4284,13 +4285,56 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
 /// What can go wrong: a constant a flight's shader really writes, in a
 /// block that the title (or an earlier flight's copy-back) also wrote, or
 /// for the first time, is read as it was before that flight.
+///
+/// [`placed_is_titles`] is the same for a copy at its place in a list.
+#[cfg(feature = "diagnostics")]
+pub(crate) static PLACED_TITLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a copy at its place in a list (`place`) into bytes that flights
+/// in the air have declared written, but that no shader's write went into
+/// lately, is taken for the title's own: title memory takes it at
+/// submission, as with nothing in the air, and the steps of the submission
+/// that read its destination on the CPU do not wait for the flights (on
+/// unless `VICTORY_PLACED_TITLE=0`; in an A/B run that names it, as its
+/// phase says). It goes with [`fill_is_titles`]: that rule alone moved the
+/// wait from the fill to the copy. `declared`: whether a flight in the air declares the destination
+/// at all; where none does, nothing in the air can write it.
+///
+/// The title copies some hundred bytes of constants a frame into its ring,
+/// in the heap that skinning passes declare written as a whole, and fills a
+/// constant buffer from them in the same submission. The copy was left to
+/// the card alone, so the fill stood until every flight had landed: at
+/// Jason's house 2 to 10 ms a frame, some 40 ms at a time ("waits for a
+/// fill of upload memory ... a copy at its place in a list writes what it
+/// reads", run abj20).
+///
+/// What can go wrong: a flight in the air whose shader does write those
+/// bytes, for the first time in 600 frames, lands after the copy was
+/// taken: title memory holds its bytes, not the copy's, until this
+/// submission lands (the card has them in the right order all along).
+///
+/// From ProjectLeonida/mandy (`leonida-gpu/src/host.rs` and `host/place.rs`,
+/// `LEONIDA_PLACED_TITLE` with `LEONIDA_PLACED_UNDECLARED`; GPL-3.0), which
+/// measured 88.5 to 73.9 ms a frame with it at its test place. Here, at
+/// Jason's house with the camera turning, by phases of one run: this rule
+/// alone -0.21 +-1.87 ms (abj21, the fills still waiting); with it on, the
+/// fills' rule -1.83 +-1.22 ms median and -2.15 +-1.32 mean (abj22).
+fn placed_is_titles(dst: usize, len: usize, declared: bool) -> bool {
+    const SMALL: usize = 64 << 10;
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_TITLE").is_none_or(|v| v != "0"));
+    #[cfg(feature = "diagnostics")]
+    let on = crate::ab::pick("VICTORY_PLACED_TITLE").unwrap_or(on);
+    on && len <= SMALL && (!declared || !crate::watch::landed_lately(dst, len, 600))
+}
+
 fn fill_is_titles(src: usize, len: usize) -> bool {
     const SMALL: usize = 64 << 10;
     static MODE: OnceLock<u32> = OnceLock::new();
     let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_FILL_TITLE").ok().as_deref() {
+        Some("0") => 0,
         Some("1") => 1,
-        Some("2") => 2,
-        _ => 0,
+        _ => 2,
     });
     #[cfg(feature = "diagnostics")]
     let mode = crate::ab::pick("VICTORY_FILL_TITLE").map_or(mode, |on| if on { 2 } else { 0 });
@@ -10275,14 +10319,21 @@ impl HostList {
                         crate::port_journal::prep_wrote();
                     }
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
+                    // Declared by flights, but the title's own by what has
+                    // landed there (`placed_is_titles`).
+                    let titles = !free && p.titles(air);
                     batch.fill();
-                    if free {
+                    if free || titles {
                         if !batch.due.is_empty() {
                             batch.refresh_textures();
                         }
                         batch.title_wrote(p.dst, p.len);
                     }
-                    if let Some(bytes) = p.prepare(free) {
+                    #[cfg(feature = "diagnostics")]
+                    if titles {
+                        PLACED_TITLES.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if let Some(bytes) = p.prepare(free, titles) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
                     }
                     (started, p.len)
