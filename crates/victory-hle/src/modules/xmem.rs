@@ -712,11 +712,16 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         unsafe { count.write(0) };
         return 0;
     }
-    tracing::debug!(
-        n,
-        flags = format_args!("{flags:#x}"),
-        "XMemAllocatePhysicalPages"
-    );
+    static TAKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let taken = TAKEN.fetch_add(n, Ordering::Relaxed) + n;
+    if n >= 256 {
+        tracing::info!(
+            mb = n * PAGE >> 20,
+            in_all_mb = taken * PAGE >> 20,
+            flags = format_args!("{flags:#x}"),
+            "the title takes physical pages (XMemAllocatePhysicalPages)"
+        );
+    }
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
@@ -1976,7 +1981,10 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // 1,024th: "used" is all the process has committed, the layer's own
     // memory and the card's included (27 GB in run 60's gameplay against a
     // limit of 13.5 GB). A title that budgets its streaming from these two
-    // figures believes it is far over its limit.
+    // figures believes it is far over its limit. (This title does not: it
+    // asks once, after it has taken its pages, 4,679 MB in four askings as
+    // a Series S, and told a limit of 13.8 GB and 512 MB used it took the
+    // same and streamed the same; runs tm1 and tm2.)
     // shortcut: the figure is not yet the title's own memory alone (its
     // heaps and the pages it mapped); count those if this line shows the
     // title asking.

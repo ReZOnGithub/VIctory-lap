@@ -24,6 +24,12 @@ pub struct HleModule {
 }
 
 impl HleModule {
+    /// Answers for a few functions of a DLL the title ships, which is
+    /// loaded all the same and answers for the rest (`modules::bvh`).
+    pub fn beside_title(&self) -> bool {
+        self.name == "bvh"
+    }
+
     pub fn serves(&self, dll: &str) -> bool {
         let dll = dll.to_ascii_lowercase();
         self.dlls
