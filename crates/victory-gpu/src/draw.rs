@@ -4725,6 +4725,13 @@ impl State {
                         let (since, first_frame) = *g.get_or_insert((std::time::Instant::now(), frame));
                         if since.elapsed().as_secs() >= 5 {
                             let f = frame.saturating_sub(first_frame).max(1) as f64;
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                let [named, unnamed, views] = AFRESH_NAMED.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / f);
+                                tracing::info!(
+                                    "slots of tables made afresh per frame, slot by slot: {named:.0} the reader's entries name, {unnamed:.0} they do not ({views:.0} of those hold a view)"
+                                );
+                            }
                             tracing::info!(
                                 "tables made afresh per frame: {:.0} ({:.0} slots); {:.0} found made in their list (VICTORY_TABLE_BY_CONTENT {}; VICTORY_TABLE_SEEN=1 also counts those another list made); {}; {}",
                                 MADE.swap(0, Ordering::Relaxed) as f64 / f,
@@ -4874,6 +4881,14 @@ impl State {
                     }
                 }
                 let listed = slot_afresh(list, heap, host, group, &selected, table, title_first, recording, list_views, k, first + k);
+                #[cfg(feature = "diagnostics")]
+                {
+                    let named = group.entry(k).is_some();
+                    crate::counts::add(&AFRESH_NAMED[usize::from(!named)], 1);
+                    if !named && listed.is_some() {
+                        crate::counts::add(&AFRESH_NAMED[2], 1);
+                    }
+                }
                 let Some(slots) = build.as_mut() else {
                     continue;
                 };
@@ -6147,6 +6162,13 @@ fn poison_constant(list: &HostList, host: &crate::descriptor::host::HostHeap, si
 /// would be, `count`), those slots, and their constant buffers' bytes.
 #[cfg(feature = "diagnostics")]
 static CBV_SKIPPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Diagnostics, since the last line: slots of tables made afresh that the
+/// reader's used-resource entries name; those they do not name, made all the
+/// same (a shader may index past its entries); and of these, the ones the
+/// title has a view in.
+#[cfg(feature = "diagnostics")]
+static AFRESH_NAMED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Beside the "tables made afresh" line, over `f` frames: what the views a
 /// thread keeps across recordings (`VICTORY_VIEWS_KEPT`) and the lock-free

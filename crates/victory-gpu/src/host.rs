@@ -7707,6 +7707,33 @@ impl Host {
     }
 
     fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+        // Diagnostics: the thread that prepares submissions works 0.2 ms
+        // more at each in an A/B run's phases that name the switch
+        // (`VICTORY_PROBE_PREPARE_US=<n>`: that many microseconds).
+        #[cfg(feature = "diagnostics")]
+        {
+            static US: OnceLock<u64> = OnceLock::new();
+            let us = *US.get_or_init(|| {
+                std::env::var("VICTORY_PROBE_PREPARE_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(200)
+            });
+            crate::cores::probe("VICTORY_PROBE_PREPARE", us);
+            // And 2 ms more (`VICTORY_PROBE_LEFTOVER_US=<n>`) at each one
+            // prepared while a present of the title's is in the line behind
+            // it: the frame's last submissions, which the title's next frame
+            // waits for.
+            if crate::queue::present_waits() {
+                static LEFT: OnceLock<u64> = OnceLock::new();
+                let us = *LEFT.get_or_init(|| {
+                    std::env::var("VICTORY_PROBE_LEFTOVER_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2000)
+                });
+                static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() || n % 4096 == 0 {
+                    tracing::info!(n, frame = crate::frame::current(), "submissions prepared with a present behind them, so far (VICTORY_PROBE_LEFTOVER)");
+                }
+                crate::cores::probe("VICTORY_PROBE_LEFTOVER", us);
+            }
+        }
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             self.submit(&runs, parts, true)
@@ -13033,10 +13060,17 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         // Diagnostics: the thread that prepares submissions works a
-        // millisecond more a frame in an A/B run's phases that name the
-        // switch.
+        // millisecond more a frame, at the present, in an A/B run's phases
+        // that name the switch (`VICTORY_PROBE_LANE_US=<n>`: that many
+        // microseconds).
         #[cfg(feature = "diagnostics")]
-        crate::cores::probe("VICTORY_PROBE_LANE", 1000);
+        {
+            static US: OnceLock<u64> = OnceLock::new();
+            let us = *US.get_or_init(|| {
+                std::env::var("VICTORY_PROBE_LANE_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1000)
+            });
+            crate::cores::probe("VICTORY_PROBE_LANE", us);
+        }
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {

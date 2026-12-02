@@ -1022,6 +1022,13 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 const RUNS: usize = 0;
 const PRESENTS: usize = 1;
+
+/// Diagnostics: whether a present of the title's is in the line now (what is
+/// being prepared was submitted before it: the frame's last submissions).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn present_waits() -> bool {
+    LANE.lock().presents > 0
+}
 const DEPTH: usize = 2;
 const DEEPEST: usize = 3;
 const ROOM: usize = 4;

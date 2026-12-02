@@ -9,6 +9,11 @@ use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
 mod behind;
+/// Diagnostics: whether a present of the title's is in the line of submissions now.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn present_waits() -> bool {
+    behind::present_waits()
+}
 
 /// Whether the thread that prepares submissions stands now with entries in
 /// its line (`behind::STANDS`), for `crate::list::thin`.
