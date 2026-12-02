@@ -493,6 +493,10 @@ impl Recording {
             let closed = match &chunk {
                 Some(chunk) => {
                     let began = std::time::Instant::now();
+                    #[cfg(feature = "diagnostics")]
+                    if words_census::on() {
+                        words_census::note(chunk);
+                    }
                     let (calls, closed) = translate(back, chunk, || self.abandoned.load(Acquire));
                     STATS[0].fetch_add(calls, Relaxed);
                     STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -668,10 +672,96 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
         .collect()
 }
 
+/// Diagnostics (`VICTORY_WORDS_CENSUS=1`): how much of what the title
+/// records it recorded word for word in an earlier frame: by piece of a
+/// recording, and call by call (by kind of call). What a translation kept
+/// across frames could be found by.
+#[cfg(feature = "diagnostics")]
+mod words_census {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub(super) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_WORDS_CENSUS").is_some_and(|v| v == "1"))
+    }
+
+    const SHARDS: usize = 64;
+    static SEEN: [Mutex<Option<HashMap<u64, u64>>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
+    /// Pieces: in an earlier frame, earlier in this one, new; and their words.
+    static PIECES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    /// Calls by kind (the 64 most usual numbers): seen before, and all.
+    static CALLS: [[AtomicU64; 2]; 96] = [const { [const { AtomicU64::new(0) }; 2] }; 96];
+
+    fn hash(seed: u64, words: &[u64]) -> u64 {
+        let mut h = seed ^ 0x9e37_79b9_7f4a_7c15;
+        for &w in words {
+            h = (h ^ w).wrapping_mul(0xff51_afd7_ed55_8ccd);
+            h ^= h >> 32;
+        }
+        h
+    }
+
+    /// Whether `key` was seen in an earlier frame (0), in this one (1), or never (2).
+    fn seen(key: u64) -> usize {
+        let frame = crate::frame::current();
+        let mut shard = SEEN[(key >> 7) as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+        let map = shard.get_or_insert_with(HashMap::new);
+        if map.len() > 200_000 {
+            map.retain(|_, last| frame.saturating_sub(*last) < 8);
+        }
+        match map.insert(key, frame) {
+            Some(last) if last < frame => 0,
+            Some(_) => 1,
+            None => 2,
+        }
+    }
+
+    pub(super) fn note(stream: &[u64]) {
+        let which = seen(hash(1, stream));
+        PIECES[which].fetch_add(1, Relaxed);
+        PIECES[3 + which].fetch_add(stream.len() as u64, Relaxed);
+        let mut i = 0;
+        while i < stream.len() {
+            let (op, len) = ((stream[i] & 0xffff) as usize, (stream[i] >> 16) as usize);
+            let Some(w) = stream.get(i..i + 1 + len) else { break };
+            i += 1 + len;
+            let c = &CALLS[op.min(95)];
+            c[1].fetch_add(1, Relaxed);
+            if seen(hash(2, w)) == 0 {
+                c[0].fetch_add(1, Relaxed);
+            }
+        }
+    }
+
+    pub(super) fn line(frames: f64) {
+        let p: [f64; 6] = std::array::from_fn(|i| PIECES[i].swap(0, Relaxed) as f64 / frames);
+        let mut calls: Vec<(usize, f64, f64)> = CALLS
+            .iter()
+            .enumerate()
+            .map(|(op, c)| (op, c[0].swap(0, Relaxed) as f64 / frames, c[1].swap(0, Relaxed) as f64 / frames))
+            .filter(|c| c.2 >= 1.0)
+            .collect();
+        calls.sort_by(|a, b| b.2.total_cmp(&a.2));
+        let all: f64 = calls.iter().map(|c| c.2).sum();
+        let before: f64 = calls.iter().map(|c| c.1).sum();
+        let by: Vec<String> = calls.iter().take(24).map(|c| format!("{}: {:.0} of {:.0}", c.0, c.1, c.2)).collect();
+        tracing::info!(
+            "words census per frame (VICTORY_WORDS_CENSUS): pieces {:.1} as in an earlier frame ({:.0} words), {:.1} as earlier in this frame ({:.0}), {:.1} new ({:.0}); calls {:.0} of {:.0} word for word as in one of the 8 frames before; by call number: {}",
+            p[0], p[3], p[1], p[4], p[2], p[5], before, all, by.join(", ")
+        );
+    }
+}
+
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
     if !wanted() || !on() {
         return;
+    }
+    #[cfg(feature = "diagnostics")]
+    if words_census::on() {
+        words_census::line(frames);
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
