@@ -549,6 +549,25 @@ pub(crate) fn note_drop(this: This) {
     }
 }
 
+/// Diagnostics (`VICTORY_DISPATCH_CENSUS=1`): counts a dispatch by its
+/// shader, among the drops' lines (as "CENSUS dispatch <hash>").
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn note_dispatch(this: This, groups: [u32; 3]) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_DISPATCH_CENSUS").is_some_and(|v| v == "1")) || this.is_null() {
+        return;
+    }
+    let hash = pipeline(this).shaders.first().map(|s| s.hash.clone()).unwrap_or_default();
+    let size = match u64::from(groups[0]) * u64::from(groups[1]) * u64::from(groups[2]) {
+        0..=1 => "1 group",
+        2..=64 => "2-64 groups",
+        65..=4096 => "65-4096 groups",
+        _ => "more groups",
+    };
+    let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
+    *drops.get_or_insert_with(HashMap::new).entry(format!("CENSUS dispatch {hash} {size}")).or_default() += 1;
+}
+
 /// Counts a draw or dispatch dropped for `why` (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn note_why(why: String) {

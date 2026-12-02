@@ -3615,6 +3615,8 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        crate::pipeline::note_dispatch(self.pipeline as This, [x, y, z]);
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
