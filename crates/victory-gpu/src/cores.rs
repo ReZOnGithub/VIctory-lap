@@ -774,6 +774,52 @@ pub(crate) fn burn() {
     });
 }
 
+/// Diagnostics: memory taken from the PC for nothing while
+/// `VICTORY_PROBE_RAM` is on in an A/B run (`VICTORY_PROBE_RAM_MB`, 2048):
+/// committed, written once and then touched page by page every half second
+/// so that it stays in memory, given back when the switch goes off. To
+/// measure what the frame costs per gigabyte the PC is short of.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn ram_probe() {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    if crate::ab::bit("VICTORY_PROBE_RAM").is_none() {
+        return;
+    }
+    STARTED.call_once(|| {
+        let mb = std::env::var("VICTORY_PROBE_RAM_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(2048).min(16 << 10);
+        let _ = std::thread::Builder::new().name("victory-ram-probe".into()).spawn(move || {
+            let len = mb << 20;
+            let mut held: usize = 0;
+            loop {
+                let on = crate::ab::pick("VICTORY_PROBE_RAM") == Some(true);
+                if on && held == 0 {
+                    // SAFETY: a new allocation of our own.
+                    held = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+                    tracing::info!(mb, got = held != 0, "memory taken for nothing (VICTORY_PROBE_RAM)");
+                } else if !on && held != 0 {
+                    // SAFETY: the allocation made above, nothing else has it.
+                    unsafe { VirtualFree(held as *mut _, 0, MEM_RELEASE) };
+                    held = 0;
+                    tracing::info!(mb, "memory given back (VICTORY_PROBE_RAM)");
+                }
+                if held != 0 {
+                    let began = std::time::Instant::now();
+                    for at in (0..len).step_by(4096) {
+                        // SAFETY: inside the allocation; ours alone.
+                        unsafe { ((held + at) as *mut u8).write_volatile(1) };
+                    }
+                    let took = began.elapsed();
+                    if took.as_millis() > 200 {
+                        tracing::info!(ms = took.as_millis() as u64, "touching the memory taken for nothing took long (VICTORY_PROBE_RAM)");
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        });
+    });
+}
+
 /// Diagnostics: the priorities of [`SWITCHED`] as their switches are now;
 /// called at each frame's end (a comparison and no more while none changed).
 #[cfg(feature = "diagnostics")]

@@ -143,6 +143,17 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
+/// What the host has left to commit (physical memory and page file
+/// together) in bytes, from `GlobalMemoryStatusEx`.
+pub(crate) fn commit_left() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullAvailPageFile)
+}
+
 /// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
 pub(crate) fn available_physical_ram() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -1419,9 +1430,10 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
-    /// The list that runs those transitions just before this one, made
-    /// when the list first has such transitions ([`lazy_prelude`]).
-    prelude: OnceLock<Option<Prelude>>,
+    /// The list that runs those transitions just before this one, made (or
+    /// taken from those given back, [`prelude_shared`]) when the list first
+    /// has such transitions ([`lazy_prelude`]).
+    prelude: Mutex<Option<Prelude>>,
     /// How many of this list's preludes are still to be recorded and sent
     /// on the sending thread ([`PreludeRecord`]). A prelude recorded on the
     /// submitting thread meanwhile waits for them to be sent first, or it
@@ -1473,6 +1485,36 @@ pub(crate) struct HostList {
 
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+
+/// Whether a list gives its prelude back when it is reset, for the next
+/// list that needs one (on unless `VICTORY_PRELUDE_SHARED=0`: a list keeps
+/// the prelude it once had, as before).
+///
+/// Nearly every host list comes to need a prelude once, and kept it: in
+/// Jason's house 1,580 preludes for 1,546 lists, of which some 80 are
+/// recorded a frame (run dsl1), each an allocator and a list of the
+/// driver's, 0.7 MB of the process's memory as they are made. The PC had
+/// 200 MB of its 32 GB free there, and Windows read 25 to 540 pages a second
+/// back from the page file. A list's submissions have run when it is reset,
+/// its prelude's with them: the prelude is the next list's then.
+fn prelude_shared() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_SHARED").is_none_or(|v| v != "0"))
+}
+
+/// Preludes given back by lists that were reset ([`prelude_shared`]).
+static PRELUDES: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
+
+/// The most of them kept: what more come back are let go.
+const PRELUDES_KEPT: usize = 256;
+
+/// Since the start: preludes taken from those given back.
+pub(crate) static PRELUDES_TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many preludes wait to be taken.
+pub(crate) fn preludes_spare() -> usize {
+    PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
 
 /// Whether a submission's preludes are recorded on the sending thread, in
 /// the same send as the `ExecuteCommandLists` that runs them
@@ -6065,10 +6107,7 @@ impl Host {
                 &allocator,
                 None,
             )?;
-            let prelude = OnceLock::new();
-            if !lazy_prelude() {
-                let _ = prelude.set(self.make_prelude());
-            }
+            let prelude = Mutex::new(if lazy_prelude() { None } else { self.make_prelude() });
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
             let pipelines = std::sync::Arc::<Mutex<std::collections::BTreeSet<String>>>::default();
@@ -9142,6 +9181,18 @@ impl HostList {
                 }
             }
         }
+        // Every submission of the list has run, and its prelude with each:
+        // the prelude is for the next list that needs one. (Not while a
+        // record of it is still to be made on the sending thread.)
+        if prelude_shared() && self.prelude_due.load(Ordering::Acquire) == 0 {
+            let given = self.prelude.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(prelude) = given {
+                let mut spare = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
+                if spare.len() < PRELUDES_KEPT {
+                    spare.push(prelude);
+                }
+            }
+        }
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -9613,11 +9664,19 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
-        let Some((allocator, list)) = self
-            .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude()))
-            .as_ref()
-        else {
+        let held = {
+            let mut prelude = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
+            if prelude.is_none() {
+                // One a list that was reset gave back, or a new one.
+                let spare = prelude_shared().then(|| PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop()).flatten();
+                if spare.is_some() {
+                    PRELUDES_TAKEN.fetch_add(1, Ordering::Relaxed);
+                }
+                *prelude = spare.or_else(|| host().and_then(|h| h.make_prelude()));
+            }
+            prelude.clone()
+        };
+        let Some((allocator, list)) = held.as_ref() else {
             fail(format_args!("no host list for a state prelude"));
         };
         if defer {

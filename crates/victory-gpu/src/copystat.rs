@@ -1084,7 +1084,7 @@ fn log_memory() {
          lists were made; twins of depth textures: {:.0} MB; host copies of \
          placed textures whose title memory is not mapped any more (estimate): {:.0} MB, of \
          them still shown by a descriptor slot {:.0} MB; the pipeline library's mapped file \
-         let go from memory so far: {:.0} MB; our own blocks of 32 MB and more, in MB: {}",
+         let go from memory so far: {:.0} MB; our own blocks of 32 MB and more, in MB: {}; preludes          taken from those lists gave back {} ({} waiting; VICTORY_PRELUDE_SHARED)",
         views[6],
         views[7],
         views[3],
@@ -1098,6 +1098,8 @@ fn log_memory() {
         mb(census[9]),
         mb(kept[6]),
         big_blocks(),
+        crate::host::PRELUDES_TAKEN.load(Relaxed),
+        crate::host::preludes_spare(),
     );
     // Round 3: whether windows hold the same memory more than once (they
     // can, once they are cut finer than 4 MiB), and how many host lists

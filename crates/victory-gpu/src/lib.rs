@@ -147,6 +147,13 @@ pub fn frame_phase() -> u32 {
 pub fn frames_begun() -> u64 {
     frame::current()
 }
+
+/// What the host has left to commit (physical memory and page file), in
+/// bytes, if it says.
+#[cfg(windows)]
+pub fn commit_left() -> Option<u64> {
+    host::commit_left()
+}
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]

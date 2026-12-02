@@ -150,7 +150,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files, id: decoded::file_id(&kept) });
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
@@ -277,6 +277,258 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    /// Of the file's path: what [`decoded`] knows the file by.
+    id: u64,
+}
+
+/// Requests' decoded bytes, kept (on unless `VICTORY_DSTORAGE_CACHE=0`;
+/// `VICTORY_DSTORAGE_CACHE_MB=<n>`: so many megabytes at most, 1536 unless
+/// set; A/B-able in diagnostics builds).
+///
+/// The title asks for the same data again and again. Indoors, turning the
+/// camera in Jason's house, it made 4,490 requests a second for 269 MB a
+/// second of decoded bytes, every one of them a request it had made one to
+/// two seconds before: 13,002 different requests, 851 MB in all, round and
+/// round (the streaming log of run dsl1, 242 s). Each was read, inflated
+/// and unpacked anew, by sixteen workers that used 1.85 processors of a PC
+/// that has none to spare. A game's archives do not change while it runs:
+/// a request for the same bytes of the same file, decoded the same way, has
+/// the same result, which is kept here and copied to the destination the
+/// next time.
+///
+/// Kept: requests whose source is a file and that are decoded (zlib,
+/// BCPack), up to 32 MiB each, from the second time one is made (what the
+/// title loads once, as a world comes up, is most of what it asks for: kept
+/// from the first time, 1.4 GB of it lay there at the boat mission, where
+/// 11 to 53 requests a second found theirs; run ab_g82); the least lately
+/// asked for go first when the
+/// limit is reached, and nothing is added while the PC has under 3 GiB left
+/// to commit (asked every 64th time). Not by the memory it has free: with
+/// the title in its world the PC has 200 MB of its 32 GB free whatever is
+/// done, and 2 GB more taken from it for nothing made the frame no longer
+/// (+0.19 +-0.74 ms, A/B run abs8: what goes to the page file is what
+/// nothing touches).
+mod decoded {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    /// What a request's decoded bytes follow from.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub(super) struct Key {
+        pub(super) file: u64,
+        pub(super) offset: u64,
+        pub(super) source: u32,
+        pub(super) destination: u32,
+        pub(super) intermediate: u32,
+        /// The options that say how it is decoded.
+        pub(super) options: u32,
+    }
+
+    struct Entry {
+        bytes: Arc<[u8]>,
+        /// [`CLOCK`] when it was last asked for.
+        used: u64,
+    }
+
+    const SHARDS: usize = 16;
+    /// The largest result kept.
+    const LARGEST: usize = 32 << 20;
+    /// What the PC must have left to commit for a result to be added.
+    const FREE: u64 = 3 << 30;
+
+    static MAPS: [Mutex<Option<HashMap<Key, Entry>>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    static CLOCK: AtomicU64 = AtomicU64::new(1);
+    /// The requests made once so far and not kept (by a hash of what they
+    /// follow from); forgotten all together when there are a million.
+    static ONCE: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+
+    /// Whether the request `key` says was made before (and notes it made).
+    fn made_before(key: &Key) -> bool {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut hasher);
+        let mut once = ONCE.lock().unwrap_or_else(|e| e.into_inner());
+        let once = once.get_or_insert_with(Default::default);
+        if once.len() >= 1 << 20 {
+            once.clear();
+        }
+        !once.insert(hasher.finish())
+    }
+    /// Since the last line of the log: results found, their bytes, results
+    /// not found, their bytes, bytes let go, results not added for want of
+    /// free memory.
+    static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+    pub(super) fn on() -> bool {
+        #[cfg(feature = "diagnostics")]
+        if let Some(on) = victory_gpu::switched("VICTORY_DSTORAGE_CACHE") {
+            return on;
+        }
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_CACHE").is_none_or(|v| v != "0"))
+    }
+
+    /// The most bytes kept.
+    fn limit() -> u64 {
+        static LIMIT: OnceLock<u64> = OnceLock::new();
+        *LIMIT.get_or_init(|| {
+            std::env::var("VICTORY_DSTORAGE_CACHE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1536) << 20
+        })
+    }
+
+    fn shard(key: &Key) -> &'static Mutex<Option<HashMap<Key, Entry>>> {
+        let mix = (key.offset ^ key.file.rotate_left(17)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        &MAPS[(mix >> 60) as usize % SHARDS]
+    }
+
+    /// A path's number.
+    pub(super) fn file_id(path: &str) -> u64 {
+        // (FNV-1a over the path as the title spelt it, whatever its case.)
+        path.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b.to_ascii_lowercase())).wrapping_mul(0x0100_0000_01b3))
+    }
+
+    /// The decoded bytes of the request `key` says, if they are kept.
+    pub(super) fn get(key: &Key) -> Option<Arc<[u8]>> {
+        let mut map = shard(key).lock().unwrap_or_else(|e| e.into_inner());
+        match map.as_mut().and_then(|m| m.get_mut(key)) {
+            Some(entry) => {
+                entry.used = CLOCK.fetch_add(1, Relaxed);
+                STATS[0].fetch_add(1, Relaxed);
+                STATS[1].fetch_add(entry.bytes.len() as u64, Relaxed);
+                Some(entry.bytes.clone())
+            }
+            None => None,
+        }
+    }
+
+    /// Keeps `bytes` as what the request `key` says decodes to.
+    pub(super) fn put(key: Key, bytes: &[u8]) {
+        STATS[2].fetch_add(1, Relaxed);
+        STATS[3].fetch_add(bytes.len() as u64, Relaxed);
+        if bytes.is_empty() || bytes.len() > LARGEST || limit() == 0 {
+            return;
+        }
+        // (Only what is asked for again is worth its memory.)
+        if !made_before(&key) {
+            return;
+        }
+        // (Every 64th time: whether the PC has commit to spare.)
+        static SPARE: AtomicU64 = AtomicU64::new(1);
+        let n = CLOCK.fetch_add(1, Relaxed);
+        if n % 64 == 0 {
+            let free = victory_gpu::commit_left().unwrap_or(u64::MAX);
+            SPARE.store(u64::from(free >= FREE), Relaxed);
+            if free < FREE / 2 {
+                // (And what is kept is what it lacks: a quarter goes.)
+                trim(BYTES.load(Relaxed) / 4 * 3);
+            }
+        }
+        if SPARE.load(Relaxed) == 0 {
+            STATS[5].fetch_add(1, Relaxed);
+            return;
+        }
+        let len = bytes.len() as u64;
+        {
+            let mut map = shard(&key).lock().unwrap_or_else(|e| e.into_inner());
+            let map = map.get_or_insert_with(HashMap::new);
+            if let Some(old) = map.insert(key, Entry { bytes: Arc::from(bytes), used: n }) {
+                BYTES.fetch_sub(old.bytes.len() as u64, Relaxed);
+            }
+        }
+        if BYTES.fetch_add(len, Relaxed) + len > limit() {
+            trim(limit() / 10 * 9);
+        }
+    }
+
+    /// Lets go of the results least lately asked for until `most` bytes are
+    /// kept at most. One thread at a time; the others go on.
+    fn trim(most: u64) {
+        static TRIMMING: Mutex<()> = Mutex::new(());
+        let Ok(_one) = TRIMMING.try_lock() else {
+            return;
+        };
+        let mut all: Vec<(u64, Key, u64)> = Vec::new();
+        for map in &MAPS {
+            if let Some(map) = map.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                all.extend(map.iter().map(|(k, e)| (e.used, *k, e.bytes.len() as u64)));
+            }
+        }
+        all.sort_unstable_by_key(|e| e.0);
+        let mut kept = BYTES.load(Relaxed);
+        for (used, key, _) in all {
+            if kept <= most {
+                break;
+            }
+            let mut map = shard(&key).lock().unwrap_or_else(|e| e.into_inner());
+            // (Not one asked for since it was looked at.)
+            if let Some(map) = map.as_mut()
+                && map.get(&key).is_some_and(|e| e.used == used)
+                && let Some(gone) = map.remove(&key)
+            {
+                let len = gone.bytes.len() as u64;
+                kept = BYTES.fetch_sub(len, Relaxed) - len;
+                STATS[4].fetch_add(len, Relaxed);
+            }
+        }
+    }
+
+    /// A line of the log every five seconds while there are requests.
+    pub(super) fn line() {
+        static SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        let Ok(mut since) = SINCE.try_lock() else {
+            return;
+        };
+        let began = *since.get_or_insert_with(std::time::Instant::now);
+        let secs = began.elapsed().as_secs_f64();
+        if secs < 5.0 {
+            return;
+        }
+        *since = Some(std::time::Instant::now());
+        let [found, found_bytes, not, not_bytes, gone, refused] = STATS.each_ref().map(|s| s.swap(0, Relaxed) as f64);
+        if found + not == 0.0 {
+            return;
+        }
+        let entries: usize = MAPS.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len)).sum();
+        tracing::info!(
+            "dstorage: decoded requests kept (VICTORY_DSTORAGE_CACHE {}), a second: {:.0} found ({:.1} MB copied), {:.0} decoded ({:.1} MB); {} kept, {} MB of {} at most; {:.1} MB let go, {:.0} not added for want of commit",
+            if on() { "on" } else { "off" },
+            found / secs,
+            found_bytes / 1e6 / secs,
+            not / secs,
+            not_bytes / 1e6 / secs,
+            entries,
+            BYTES.load(Relaxed) >> 20,
+            limit() >> 20,
+            gone / 1e6 / secs,
+            refused / secs,
+        );
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn what_was_decoded_is_found_again_by_what_it_follows_from() {
+            let key = |offset| Key { file: file_id("G:\\Data.rpf"), offset, source: 10, destination: 40, intermediate: 0, options: 1 };
+            assert_eq!(file_id("g:\\data.RPF"), file_id("G:\\Data.rpf"));
+            assert!(get(&key(7 << 40)).is_none());
+            // Not from the first time it is made: from the second.
+            put(key(7 << 40), &[1, 2, 3]);
+            assert!(get(&key(7 << 40)).is_none());
+            put(key(7 << 40), &[1, 2, 3]);
+            assert_eq!(get(&key(7 << 40)).as_deref(), Some(&[1u8, 2, 3][..]));
+            // Another place in the file, another size, another decoding: not it.
+            assert!(get(&key(8 << 40)).is_none());
+            assert!(get(&Key { destination: 41, ..key(7 << 40) }).is_none());
+            assert!(get(&Key { options: 2, ..key(7 << 40) }).is_none());
+            // Kept anew in place of what was there.
+            put(key(7 << 40), &[9]);
+            assert_eq!(get(&key(7 << 40)).as_deref(), Some(&[9u8][..]));
+        }
+    }
 }
 
 /// How files are read (`VICTORY_DSTORAGE_IO`).
@@ -1424,6 +1676,27 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
+    // What it decodes to may be kept from the last time (`decoded`).
+    let kept = (options & MEMORY_SOURCE == 0 && decoded::on()).then(|| decoded::Key {
+        // SAFETY: a file object we created; the title keeps it open.
+        file: unsafe { &*request.source.cast::<Instance<File>>() }.state.id,
+        offset: request.offset,
+        source: request.source_size,
+        destination: request.destination_size,
+        intermediate: request.intermediate_size,
+        options: (options & (ZLIB | BCPACK)) as u32,
+    });
+    if let Some(key) = &kept {
+        decoded::line();
+        if let Some(bytes) = decoded::get(key) {
+            return into_destination(request, size, |out| {
+                let n = bytes.len().min(out.len());
+                out[..n].copy_from_slice(&bytes[..n]);
+                Ok(n)
+            })
+            .map_err(|hr| fail(hr, "copying what it decoded to before"));
+        }
+    }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
@@ -1435,12 +1708,24 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+    // (The bytes as they were decoded, for the next time: the destination
+    // is the title's from the moment the request is done.)
+    let mut made: Option<Vec<u8>> = None;
+    into_destination(request, size, |out| {
+        let n = match tables {
+            Some(tables) => bcpack::decode(bc, &source, out, tables)
+                .map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+            None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        }?;
+        if kept.is_some() {
+            made = Some(out[..n.min(out.len())].to_vec());
+        }
+        Ok(n)
     })?;
+    if let (Some(key), Some(bytes)) = (kept, made) {
+        decoded::put(key, &bytes);
+    }
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
