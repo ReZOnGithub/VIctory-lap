@@ -52,6 +52,27 @@ fn kinds() -> &'static [(u64, u32, u32)] {
 
 /// Whether title texture `resource` is of a kind copied back.
 pub(crate) fn wanted(resource: This) -> bool {
+    // Diagnostics (`VICTORY_TEXTURE_BACK_CENSUS=1`): the kinds of textures
+    // shaders write, by how often one is asked about here, every ten seconds.
+    #[cfg(feature = "diagnostics")]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_BACK_CENSUS").is_some()) {
+            static SEEN: Mutex<Option<(std::time::Instant, std::collections::HashMap<(u64, u32, u32), u64>)>> = Mutex::new(None);
+            if let Some(kind) = crate::resource::texture_kind(resource) {
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                let (since, map) = seen.get_or_insert_with(|| (std::time::Instant::now(), Default::default()));
+                *map.entry(kind).or_default() += 1;
+                if since.elapsed().as_secs() >= 10 {
+                    let mut all: Vec<_> = map.drain().collect();
+                    all.sort_by(|a, b| b.1.cmp(&a.1));
+                    let text: Vec<String> = all.iter().take(60).map(|((w, h, f), n)| format!("{w}x{h}f{f}: {n}")).collect();
+                    tracing::info!("textures shaders write, by kind, askings in ten seconds: {}", text.join(", "));
+                    *since = std::time::Instant::now();
+                }
+            }
+        }
+    }
     let kinds = kinds();
     !kinds.is_empty()
         && crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k))
