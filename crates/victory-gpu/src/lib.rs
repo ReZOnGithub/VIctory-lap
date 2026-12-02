@@ -137,6 +137,13 @@ pub fn switched(switch: &str) -> Option<bool> {
     ab::pick(switch)
 }
 
+/// Reads title memory at `address` into `out` without faulting; whether
+/// all of it could be read (diagnostics).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn read_title(address: usize, out: &mut [u8]) -> bool {
+    host::read_into(address as *const u8, out)
+}
+
 /// What the frame is at (`copystat::phase`), for the sampling profiler.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn frame_phase() -> u32 {

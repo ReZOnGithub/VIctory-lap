@@ -568,6 +568,21 @@ pub(crate) fn note_dispatch(this: This, groups: [u32; 3]) {
     *drops.get_or_insert_with(HashMap::new).entry(format!("CENSUS dispatch {hash} {size}")).or_default() += 1;
 }
 
+/// Diagnostics: whether this dispatch of `this` is one to list
+/// (`VICTORY_DISPATCH_ROOTS=<shader hash>`: its first 48 after frame 3,000).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn dispatch_listed(this: This) -> bool {
+    static HASH: OnceLock<Option<String>> = OnceLock::new();
+    static LEFT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(48);
+    let Some(hash) = HASH.get_or_init(|| std::env::var("VICTORY_DISPATCH_ROOTS").ok()) else {
+        return false;
+    };
+    if this.is_null() || crate::frame::current() < 3000 || LEFT.load(std::sync::atomic::Ordering::Relaxed) <= 0 {
+        return false;
+    }
+    pipeline(this).shaders.first().is_some_and(|s| s.hash == *hash) && LEFT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) > 0
+}
+
 /// Counts a draw or dispatch dropped for `why` (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn note_why(why: String) {

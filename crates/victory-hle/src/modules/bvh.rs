@@ -89,6 +89,33 @@ extern "system" fn build(this: *mut c_void, list: *mut c_void, structures: u32, 
     let real = real(BUILD, &REAL);
     let passed = passed() && real != 0;
     count(0, u64::from(structures), !passed);
+    // Diagnostics (`VICTORY_BVH_DESCS=1`): the first words of what a few
+    // build calls were handed.
+    #[cfg(feature = "diagnostics")]
+    {
+        static LEFT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+        if LEFT.load(Relaxed) == -1 {
+            LEFT.store(if std::env::var_os("VICTORY_BVH_DESCS").is_some() { 400 } else { 0 }, Relaxed);
+        }
+        // (Not the first calls: those of a world that stands.)
+        if !descs.is_null() && LEFT.load(Relaxed) > 0 && LEFT.fetch_sub(1, Relaxed) <= 12 {
+            let mut words = [0u64; 24];
+            if victory_gpu::read_title(descs as usize, bytemuck_bytes(&mut words)) {
+                let mut text = format!("build call for {structures} structures, descs at {descs:p}: {words:x?}");
+                // (Whatever looks like a pointer into the PC's own memory is followed once.)
+                for w in words {
+                    if (0x1_0000_0000..0x7fff_0000_0000).contains(&w) && w % 8 == 0 {
+                        let mut more = [0u64; 12];
+                        if victory_gpu::read_title(w as usize, bytemuck_bytes(&mut more)) {
+                            use std::fmt::Write;
+                            let _ = write!(text, " | at {w:#x}: {more:x?}");
+                        }
+                    }
+                }
+                tracing::info!("{text}");
+            }
+        }
+    }
     if passed {
         // SAFETY: the library's own function, with the title's arguments.
         let f: extern "system" fn(*mut c_void, *mut c_void, u32, *const c_void) = unsafe { std::mem::transmute(real) };
@@ -119,6 +146,13 @@ extern "system" fn rehydrate(this: *mut c_void, list: *mut c_void, structures: u
         return f(this, list, structures, descs, sizes);
     }
     0
+}
+
+/// The bytes of `words`.
+#[cfg(feature = "diagnostics")]
+fn bytemuck_bytes(words: &mut [u64]) -> &mut [u8] {
+    // SAFETY: plain words, read as bytes.
+    unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), words.len() * 8) }
 }
 
 fn name(name: &'static CStr) -> &'static str {

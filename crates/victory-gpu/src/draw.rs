@@ -3617,6 +3617,43 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         crate::pipeline::note_dispatch(self.pipeline as This, [x, y, z]);
+        // Diagnostics (`VICTORY_DISPATCH_ROOTS=<shader hash>`): what the
+        // first 48 dispatches of that shader after frame 3,000 were given:
+        // root views with their buffers, and the first slots of its tables.
+        #[cfg(feature = "diagnostics")]
+        if crate::pipeline::dispatch_listed(self.pipeline as This) {
+            use std::fmt::Write;
+            let mut text = format!("dispatch {x}x{y}x{z} roots:");
+            for (slot, root) in self.compute.iter().enumerate() {
+                match root {
+                    Root::None => {}
+                    Root::Table(a) => {
+                        let _ = write!(text, " | {slot}=table {a:#x}:");
+                        for k in 0..6u64 {
+                            match crate::descriptor::view(a + k * 32) {
+                                Some(view) => {
+                                    let v = format!("{view:?}");
+                                    let _ = write!(text, " [{k}] {}", &v[..v.len().min(150)]);
+                                }
+                                None => {
+                                    let _ = write!(text, " [{k}] -");
+                                }
+                            }
+                        }
+                    }
+                    Root::Constants(v) => {
+                        let _ = write!(text, " | {slot}=constants {:x?}", &v[..v.len().min(16)]);
+                    }
+                    Root::View(a) => {
+                        let _ = write!(text, " | {slot}=view {a:#x}");
+                        if let Some((start, len)) = crate::shadow::extent(*a) {
+                            let _ = write!(text, " in buffer {start:#x}+{len:#x}");
+                        }
+                    }
+                }
+            }
+            tracing::info!("{text}");
+        }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
