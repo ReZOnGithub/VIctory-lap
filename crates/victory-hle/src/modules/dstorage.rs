@@ -407,6 +407,42 @@ mod decoded {
     pub(super) fn put(key: Key, bytes: &[u8]) {
         STATS[2].fetch_add(1, Relaxed);
         STATS[3].fetch_add(bytes.len() as u64, Relaxed);
+        // Diagnostics (`VICTORY_DSTORAGE_PEEK=<bytes>`): what a decoded
+        // piece of that size or more holds: its first words, and the text
+        // in it (runs of eight or more printable characters, the first 60
+        // and how many in all).
+        #[cfg(feature = "diagnostics")]
+        {
+            static PEEK: OnceLock<Option<usize>> = OnceLock::new();
+            if let Some(least) = *PEEK.get_or_init(|| std::env::var("VICTORY_DSTORAGE_PEEK").ok().and_then(|v| v.trim().parse().ok()))
+                && bytes.len() >= least
+            {
+                let words: Vec<String> = bytes.chunks_exact(8).take(12).map(|c| format!("{:x}", u64::from_le_bytes(c.try_into().unwrap_or_default()))).collect();
+                let mut texts: Vec<String> = Vec::new();
+                let mut all = 0usize;
+                let mut run = String::new();
+                for &byte in bytes {
+                    if (0x20..0x7f).contains(&byte) {
+                        run.push(byte as char);
+                    } else {
+                        if run.len() >= 8 {
+                            all += 1;
+                            if texts.len() < 60 {
+                                texts.push(run.chars().take(48).collect());
+                            }
+                        }
+                        run.clear();
+                    }
+                }
+                tracing::info!(
+                    offset = key.offset,
+                    bytes = bytes.len(),
+                    "a decoded piece: words {} | {all} texts: {}",
+                    words.join(" "),
+                    texts.join(" ; ")
+                );
+            }
+        }
         if bytes.is_empty() || bytes.len() > LARGEST || limit() == 0 {
             return;
         }
@@ -1006,13 +1042,13 @@ pub(crate) mod stream_log {
     }
 
     /// Milliseconds since the Unix epoch.
-    pub(super) fn now() -> u64 {
+    pub(crate) fn now() -> u64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |t| t.as_millis() as u64)
     }
 
-    pub(super) fn line(text: std::fmt::Arguments) {
+    pub(crate) fn line(text: std::fmt::Arguments) {
         if let Some(log) = log() {
             let _ = writeln!(log.lock().unwrap_or_else(|e| e.into_inner()), "{text}");
         }
@@ -1025,8 +1061,15 @@ pub(crate) mod stream_log {
         let now = now();
         let ago = |t: Option<std::time::Instant>| now - t.map_or(0, |t| t.elapsed().as_millis() as u64);
         let r = &job.request;
+        // (And where it went: the address, or the first page's number.)
+        #[allow(unused_mut)]
+        let mut first = [0u8; 8];
+        #[cfg(feature = "diagnostics")]
+        if r.options & PAGE_DESTINATION != 0 {
+            victory_gpu::read_title(r.destination as usize, &mut first);
+        }
         line(format_args!(
-            "R\t{}\t{}\t{:x}\t{}\t{}\t{}\t{:x}\t{}\t{}\t{}\t{now}\t{:x}",
+            "R\t{}\t{}\t{:x}\t{}\t{}\t{}\t{:x}\t{}\t{}\t{}\t{now}\t{:x}\t{:x}\t{:x}",
             job.lane,
             job.seq,
             r.source as usize,
@@ -1037,7 +1080,9 @@ pub(crate) mod stream_log {
             ago(job.note.enqueued),
             ago(job.note.submitted),
             ago(Some(started)),
-            result.err().unwrap_or(0)
+            result.err().unwrap_or(0),
+            r.destination as usize,
+            u64::from_le_bytes(first)
         ));
     }
 }

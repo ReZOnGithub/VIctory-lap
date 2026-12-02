@@ -1237,6 +1237,15 @@ pub extern "system" fn XMemMapPhysicalPages(
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
     let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
+    // The streaming log: each mapping call (`X`: when, address, pages, the
+    // first page's number or 0 for an unmapping).
+    if super::dstorage::stream_log::on() {
+        super::dstorage::stream_log::line(format_args!(
+            "X\t{}\t{base:x}\t{n}\t{:x}",
+            super::dstorage::stream_log::now(),
+            pages.as_ref().and_then(|p| p.first().copied()).unwrap_or(0)
+        ));
+    }
     if port_on()
         && let Some(pages) = &pages
     {
