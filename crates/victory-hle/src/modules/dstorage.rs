@@ -1585,6 +1585,21 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
+    // Diagnostics (`VICTORY_DSTORAGE_WHO=<offset>`): who asks for the
+    // piece at that offset of its file, 16 times from the 40th asking on.
+    #[cfg(feature = "diagnostics")]
+    {
+        static WHO: OnceLock<Option<u64>> = OnceLock::new();
+        static ASKED: AtomicU64 = AtomicU64::new(0);
+        if *WHO.get_or_init(|| std::env::var("VICTORY_DSTORAGE_WHO").ok().and_then(|v| v.trim().parse().ok())) == Some(request.offset) {
+            let asked = ASKED.fetch_add(1, Ordering::Relaxed);
+            // (Where it goes is what `VICTORY_XMEM_WHO=piece` watches.)
+            super::xmem::WATCHED.store(request.destination as usize, Ordering::Relaxed);
+            if (40..56).contains(&asked) {
+                tracing::info!(asked, destination = format_args!("{:p}", request.destination), bytes = request.destination_size, "the piece is asked for by: {}", super::kernel::callers());
+            }
+        }
+    }
     let note = Note::enqueued(&request);
     queue(this, Command::Read(Read { request, note }));
 }

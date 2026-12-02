@@ -1233,6 +1233,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    who_maps(base, pages.is_null());
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
@@ -1295,6 +1296,31 @@ pub extern "system" fn XMemMapPhysicalPages(
     address
 }
 
+/// Where the piece `VICTORY_DSTORAGE_WHO` names went last (diagnostics).
+pub(crate) static WATCHED: AtomicUsize = AtomicUsize::new(0);
+
+/// Diagnostics (`VICTORY_XMEM_WHO=<hex address>`): who maps or unmaps that
+/// address, 24 times from the 80th call on.
+fn who_maps(address: usize, unmaps: bool) {
+    #[cfg(feature = "diagnostics")]
+    {
+        static WHO: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        let who = *WHO.get_or_init(|| std::env::var("VICTORY_XMEM_WHO").ok().and_then(|v| usize::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()));
+        // (`VICTORY_XMEM_WHO=0`: where the piece `VICTORY_DSTORAGE_WHO` names went last.)
+        let who = who.map(|w| if w == 0 { WATCHED.load(Ordering::Relaxed) } else { w }).filter(|w| *w != 0);
+        // (Anywhere in the 13 MB from it.)
+        if who.is_some_and(|w| (w..w + 0xcc_0000).contains(&address)) {
+            let calls = CALLS.fetch_add(1, Ordering::Relaxed);
+            if (2000..2400).contains(&calls) && (calls % 16 == 0 || unmaps) && calls % 4 == 0 {
+                tracing::info!(calls, unmaps, "the address is mapped by: {}", super::kernel::callers());
+            }
+        }
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (address, unmaps);
+}
+
 /// One page at each address; null `pages`, or a page number 0, unmaps
 /// (the title passes 0 for addresses to clear).
 pub extern "system" fn XMemMapPhysicalPagesScatter(
@@ -1306,6 +1332,11 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         return 0;
     }
     lift_thread();
+    // (Seen here for the first address: the calls below are ours.)
+    if n > 0 {
+        // SAFETY: the title passes `n` addresses.
+        who_maps(unsafe { *addresses } as usize, pages.is_null());
+    }
     if side_by_side() > 1 && n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
         let wanted: Vec<(usize, usize)> = (0..n)
