@@ -10765,6 +10765,9 @@ fn split_line(frames: f64) {
     if let Some(line) = crate::shadow::filter_line(frames) {
         tracing::info!("{line}");
     }
+    if let Some(line) = crate::shadow::window_census_line(frames) {
+        tracing::info!("{line}");
+    }
     let shared = crate::watch::shared_counts().map(|n| n as f64 / frames);
     let sc: Vec<f64> = SPANS_CALLER.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
     let tr: Vec<f64> = TITLE_RANGE.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();

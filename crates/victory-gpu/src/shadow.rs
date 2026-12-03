@@ -180,6 +180,9 @@ pub(crate) struct Shadow {
     /// copy's CPU side: then nothing is known.
     filter: std::sync::OnceLock<Box<[AtomicU64]>>,
     filter_epoch: AtomicU64,
+    /// A window: how often it was handed out, in all and at the last
+    /// census ([`window_census_line`]).
+    asks: [AtomicU64; 2],
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
@@ -4089,6 +4092,7 @@ impl Shadow {
             changes_only: Default::default(),
             filter: std::sync::OnceLock::new(),
             filter_epoch: AtomicU64::new(1),
+            asks: Default::default(),
             mapped: false,
             place: None,
         }
@@ -7324,8 +7328,61 @@ fn loose_found(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<A
     if unsized_ask {
         shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
     }
+    shadow.asks[0].fetch_add(1, Ordering::Relaxed);
     loose_count(true);
     Some(shadow)
+}
+
+/// Diagnostics (`VICTORY_WINDOW_CENSUS=1`), for the frame-rate line: how the
+/// askings for windows since the last line fall on them: how many windows
+/// and megabytes take half, four fifths and nineteen twentieths of the
+/// askings, taken from the most asked for down; and the share of askings
+/// that go to windows in card memory the CPU maps.
+pub(crate) fn window_census_line(frames: f64) -> Option<String> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_CENSUS").is_some()) {
+        return None;
+    }
+    let mut rows: Vec<(u64, u64, bool)> = LOOSE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .map(|w| {
+            let now = w.asks[0].load(Ordering::Relaxed);
+            (now - w.asks[1].swap(now, Ordering::Relaxed), w.len, w.mapped)
+        })
+        .collect();
+    rows.sort_by(|a, b| (b.0 as f64 / b.1.max(1) as f64).total_cmp(&(a.0 as f64 / a.1.max(1) as f64)));
+    let all: u64 = rows.iter().map(|r| r.0).sum();
+    let mapped: u64 = rows.iter().filter(|r| r.2).map(|r| r.0).sum();
+    let mapped_mb: u64 = rows.iter().filter(|r| r.2).map(|r| r.1).sum::<u64>() >> 20;
+    if all == 0 {
+        return None;
+    }
+    let mut text = Vec::new();
+    for share in [0.5, 0.8, 0.95, 0.99] {
+        let (mut asks, mut bytes, mut n) = (0u64, 0u64, 0);
+        for r in &rows {
+            if asks as f64 >= all as f64 * share {
+                break;
+            }
+            asks += r.0;
+            bytes += r.1;
+            n += 1;
+        }
+        text.push(format!("{:.0} % of the askings by {n} windows of {} MB", share * 100.0, bytes >> 20));
+    }
+    Some(format!(
+        "windows asked for per frame (VICTORY_WINDOW_CENSUS): {:.0} askings of {} windows, {} MB; taken by askings a megabyte: {}; in card memory the CPU maps: {} MB with {:.0} % of the askings; never asked for since the last line: {} windows of {} MB",
+        all as f64 / frames,
+        rows.len(),
+        rows.iter().map(|r| r.1).sum::<u64>() >> 20,
+        text.join(", "),
+        mapped_mb,
+        100.0 * mapped as f64 / all as f64,
+        rows.iter().filter(|r| r.0 == 0).count(),
+        rows.iter().filter(|r| r.0 == 0).map(|r| r.1).sum::<u64>() >> 20
+    ))
 }
 
 /// Remembers an answer of [`loose`]'s shared path given while `changed` was
@@ -7358,6 +7415,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         if unsized_ask {
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
+        shadow.asks[0].fetch_add(1, Ordering::Relaxed);
     };
     // The window is there already (nearly always): readers share the lock.
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
