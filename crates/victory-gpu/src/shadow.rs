@@ -174,6 +174,12 @@ pub(crate) struct Shadow {
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
+    /// With [`copy_filter`]: for every 256 bytes of the copy, a hash of what
+    /// [`Shadow::copy_filtered`] last put there (0: not known), made with
+    /// `filter_epoch`, which goes up whenever something else writes the
+    /// copy's CPU side: then nothing is known.
+    filter: std::sync::OnceLock<Box<[AtomicU64]>>,
+    filter_epoch: AtomicU64,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
@@ -2812,6 +2818,63 @@ pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// What it cannot know: that the title wrote a value over the same value.
 /// Where a shader wrote in between, through a view nobody declared, the
 /// shader's stays.
+/// Whether a copy straight into memory the card reads leaves out the
+/// 256-byte blocks that hold what they held (on; `VICTORY_COPY_FILTER=0`:
+/// not; `check`: so, and every block left out is read back from the copy
+/// and compared; A/B-able). 0: off, 1: on, 2: check.
+///
+/// The title writes its pages again with what they held: of 52 to 55 MB
+/// copied a frame in Jason's house 40 to 42 MB were the bytes copied from
+/// there the time before (run cs1). The copy's CPU side is write-combined
+/// memory, slow to read, so what it holds is known by a hash a block. Of 21
+/// to 30 MB a frame that come this way 15 to 21 are left out there, none
+/// wrongly in a run of `check` (cf1). By 7 s phases of one run each: the
+/// frame -0.34 +-0.68 ms standing in that house (cf2), -0.38 +-0.32 at the
+/// boat (cf3); pictures by phase the same (cf4).
+fn copy_filter() -> u8 {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_COPY_FILTER") {
+        return u8::from(on && crate::copystat::mode() == 0);
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_COPY_FILTER").as_deref() {
+        Ok("0") => 0,
+        Ok("check") => 2,
+        _ => {
+            // (Not while copies are timed plain or left out.)
+            #[cfg(feature = "diagnostics")]
+            if crate::copystat::mode() != 0 {
+                return 0;
+            }
+            1
+        }
+    })
+}
+
+/// Bytes [`Shadow::copy_filtered`] looked at, left out, put in, and (with
+/// `check`) left out although the copy held something else; since the last
+/// line.
+static FILTER: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A hash of a block of at most 256 bytes (whole 8-byte words; the rest of
+/// a short last block byte by byte).
+fn block_hash(bytes: &[u8]) -> u64 {
+    const K: [u64; 4] = [0x9e37_79b9_7f4a_7c15, 0xc2b2_ae3d_27d4_eb4f, 0x1656_67b1_9e37_79f9, 0x27d4_eb2f_1656_67c5];
+    let mut lanes = [0x243f_6a88_85a3_08d3u64, 0x1319_8a2e_0370_7344, 0xa409_3822_299f_31d0, 0x082e_fa98_ec4e_6c89];
+    let (words, rest) = bytes.as_chunks::<8>();
+    for four in words.chunks(4) {
+        for (lane, word) in four.iter().enumerate() {
+            lanes[lane] = (lanes[lane] ^ u64::from_le_bytes(*word)).wrapping_mul(K[lane]).rotate_left(29);
+        }
+    }
+    let mut h = lanes[0] ^ lanes[1].rotate_left(17) ^ lanes[2].rotate_left(31) ^ lanes[3].rotate_left(47);
+    for &b in rest {
+        h = (h ^ u64::from(b)).wrapping_mul(K[0]);
+    }
+    h = (h ^ bytes.len() as u64).wrapping_mul(K[1]);
+    h ^ h >> 32
+}
+
 fn send_changed() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -2832,6 +2895,21 @@ static SEND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 #[cfg(feature = "diagnostics")]
 pub(crate) fn send_stats() -> [u64; 4] {
     [0, 1, 2, 3].map(|i| SEND[i].swap(0, Ordering::Relaxed))
+}
+
+/// For the frame-rate line: what [`copy_filter`] did, per frame.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn filter_line(frames: f64) -> Option<String> {
+    let f = [0, 1, 2, 3].map(|i| FILTER[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    (f[0] > 0.0).then(|| {
+        format!(
+            "copies into memory the card reads, per frame (VICTORY_COPY_FILTER): {:.1} MB looked at, {:.1} MB left out as what the copy holds, {:.1} MB put in; left out wrongly (check): {:.0} bytes",
+            f[0] / 1e6,
+            f[1] / 1e6,
+            f[2] / 1e6,
+            f[3]
+        )
+    })
 }
 
 /// Whether what shaders wrote goes into title memory run by run
@@ -4000,6 +4078,8 @@ impl Shadow {
             card: None,
             window: false,
             changes_only: Default::default(),
+            filter: std::sync::OnceLock::new(),
+            filter_epoch: AtomicU64::new(1),
             mapped: false,
             place: None,
         }
@@ -4170,6 +4250,7 @@ impl Shadow {
     /// [`Shadow::copy_back`]; `found`, if given, is the pieces of the range
     /// that differ from the snapshot, found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
+        self.unfiltered();
         if self.place.is_some() {
             return 0;
         }
@@ -4782,6 +4863,7 @@ impl Shadow {
         held: *mut u8,
         left: &std::sync::atomic::AtomicI64,
     ) -> Result<Option<Vec<(usize, usize)>>, ()> {
+        self.unfiltered();
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -5401,8 +5483,16 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        if from < to && self.card.is_none() && self.place.is_none() && !self.written() && !self.changes_only.load(Ordering::Relaxed) {
+            let mode = copy_filter();
+            if mode != 0 {
+                return self.copy_filtered(from, to, mode == 2);
+            }
+        }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
+        // (Not through the filter: what its blocks hold is not known.)
+        self.unfiltered();
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
             for_pieces_of(from - start, to - start, |a, b| {
                 let was = self.card_held(a, b - a);
@@ -5417,6 +5507,84 @@ impl Shadow {
         self.changed(from - start, to - start);
         self.card_changed(from - start, to - start);
         to - from
+    }
+
+    /// [`Shadow::copy`] of a copy with no side in the card's memory that no
+    /// shader writes, with [`copy_filter`]: title memory is read once, into
+    /// memory of this thread's, and of the whole 256-byte blocks of the copy
+    /// only those go in whose hash is another than the block's last. Blocks
+    /// taken in part go in as they are and are not known afterwards.
+    fn copy_filtered(&self, from: usize, to: usize, check: bool) -> usize {
+        const BLOCK: usize = 256;
+        thread_local! {
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let start = self.start as usize;
+        let len = self.len as usize;
+        let filter = self.filter.get_or_init(|| (0..len.div_ceil(BLOCK)).map(|_| AtomicU64::new(0)).collect());
+        let epoch = self.filter_epoch.load(Ordering::Relaxed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let (mut same, mut sent, mut wrong) = (0u64, 0u64, 0u64);
+        TITLE.with_borrow_mut(|title| {
+            title.resize(PIECE, 0);
+            let mut at = from;
+            while at < to {
+                // (Pieces end where the copy's 64 KiB do, so blocks lie whole in them.)
+                let n = (PIECE - (at - start) % PIECE).min(to - at);
+                // (Pages that are not there read as zeros.)
+                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                let first = at - start;
+                let mut o = first;
+                while o < first + n {
+                    let b = o / BLOCK;
+                    let (lo, hi) = (o, (first + n).min(((b + 1) * BLOCK).min(len)));
+                    let bytes = &title[lo - first..hi - first];
+                    let whole = lo == b * BLOCK && hi == ((b + 1) * BLOCK).min(len);
+                    let hash = (block_hash(bytes) ^ epoch) | 1;
+                    if whole && filter[b].load(Ordering::Relaxed) == hash {
+                        same += (hi - lo) as u64;
+                        if check {
+                            // SAFETY: inside the copy's mapping; read back
+                            // (slowly: write-combined memory) to compare.
+                            let held = unsafe { std::slice::from_raw_parts(self.data.add(lo).cast_const(), hi - lo) };
+                            if held != bytes {
+                                wrong += (hi - lo) as u64;
+                                // SAFETY: as above.
+                                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(lo), hi - lo) };
+                            }
+                        }
+                    } else {
+                        // SAFETY: inside the copy's mapping; the parts of a
+                        // refresh lie apart.
+                        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(lo), hi - lo) };
+                        filter[b].store(if whole { hash } else { 0 }, Ordering::Relaxed);
+                        sent += (hi - lo) as u64;
+                    }
+                    o = hi;
+                }
+                at += n;
+            }
+        });
+        FILTER[0].fetch_add((to - from) as u64, Ordering::Relaxed);
+        FILTER[1].fetch_add(same, Ordering::Relaxed);
+        FILTER[2].fetch_add(sent, Ordering::Relaxed);
+        FILTER[3].fetch_add(wrong, Ordering::Relaxed);
+        if wrong != 0 {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(id = self.id, wrong, from = from - start, to = to - start, "blocks left out by the copy filter held something else (VICTORY_COPY_FILTER=check)");
+            }
+        }
+        // After the bytes are in: a snapshot taken meanwhile is not current.
+        self.changed(from - start, to - start);
+        to - from
+    }
+
+    /// Something else than [`Shadow::copy_filtered`] wrote the copy's CPU
+    /// side: none of its blocks is known any more.
+    fn unfiltered(&self) {
+        if self.filter.get().is_some() {
+            self.filter_epoch.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Whether shaders read and write this copy in the card's own memory
@@ -5808,6 +5976,7 @@ impl Shadow {
     /// The third of each piece is the address of its bytes, which stay as
     /// they are during the call.
     pub(crate) unsafe fn land_card(&self, pieces: &[(usize, usize, usize)], fetched_after: u64, notes: &mut crate::land::Notes) -> u64 {
+        self.unfiltered();
         let Some(card) = &self.card else {
             return 0;
         };
@@ -5850,6 +6019,7 @@ impl Shadow {
     /// as [`Shadow::land_card`]. The copy is read once and never written.
     /// Returns the bytes put into title memory.
     pub(crate) fn land_back(&self, at: usize, n: usize, notes: &mut crate::land::Notes) -> u64 {
+        self.unfiltered();
         if self.card.is_some() || n == 0 || at + n > self.len as usize {
             return 0;
         }
