@@ -6834,6 +6834,16 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    let shadow = lookup_uncounted(address, len, any);
+    if window_census()
+        && let Some(shadow) = &shadow
+    {
+        shadow.asks[0].fetch_add(1, Ordering::Relaxed);
+    }
+    shadow
+}
+
+fn lookup_uncounted(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let within_mode = find_within();
     // (`=check`: what it would have said, for the map's answer below.)
     let said = match within_mode {
@@ -7328,9 +7338,17 @@ fn loose_found(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<A
     if unsized_ask {
         shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
     }
-    shadow.asks[0].fetch_add(1, Ordering::Relaxed);
+    if window_census() {
+        shadow.asks[0].fetch_add(1, Ordering::Relaxed);
+    }
     loose_count(true);
     Some(shadow)
+}
+
+/// Whether askings are counted by copy (`VICTORY_WINDOW_CENSUS=1`).
+fn window_census() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_CENSUS").is_some())
 }
 
 /// Diagnostics (`VICTORY_WINDOW_CENSUS=1`), for the frame-rate line: how the
@@ -7339,10 +7357,46 @@ fn loose_found(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<A
 /// askings, taken from the most asked for down; and the share of askings
 /// that go to windows in card memory the CPU maps.
 pub(crate) fn window_census_line(frames: f64) -> Option<String> {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_CENSUS").is_some()) {
+    if !window_census() {
         return None;
     }
+    // The title's buffers' copies by kind: in the card's memory with a CPU
+    // side, in place, in card memory the CPU maps, in the PC's memory.
+    let mut kinds = [(0u64, 0u64, 0u64); 4];
+    let mut carded: Vec<(u64, u64)> = Vec::new();
+    for shadow in buffers_read().values().filter_map(|e| e.shadow.as_ref()) {
+        let now = shadow.asks[0].load(Ordering::Relaxed);
+        let asks = now - shadow.asks[1].swap(now, Ordering::Relaxed);
+        let kind = if shadow.card.is_some() { 0 } else if shadow.place.is_some() { 1 } else if shadow.mapped { 2 } else { 3 };
+        kinds[kind].0 += 1;
+        kinds[kind].1 += shadow.len;
+        kinds[kind].2 += asks;
+        if kind == 0 {
+            carded.push((asks, shadow.len));
+        }
+    }
+    carded.sort_by(|a, b| (b.0 as f64 / b.1.max(1) as f64).total_cmp(&(a.0 as f64 / a.1.max(1) as f64)));
+    let carded_asks: u64 = carded.iter().map(|c| c.0).sum();
+    let mut by = Vec::new();
+    for share in [0.5, 0.8, 0.95] {
+        let (mut asks, mut bytes) = (0u64, 0u64);
+        for c in &carded {
+            if asks as f64 >= carded_asks as f64 * share {
+                break;
+            }
+            asks += c.0;
+            bytes += c.1;
+        }
+        by.push(format!("{:.0} % by {} MB", share * 100.0, bytes >> 20));
+    }
+    let names = ["in the card's memory with a CPU side", "in place", "in card memory the CPU maps", "in the PC's memory"];
+    let buffers: Vec<String> = names.iter().zip(&kinds).map(|(n, k)| format!("{n}: {} of {} MB, {:.0} askings", k.0, k.1 >> 20, k.2 as f64 / frames)).collect();
+    tracing::info!(
+        "title buffers' copies asked for per frame (VICTORY_WINDOW_CENSUS): {}; of those in the card's memory, never asked for since the last line: {} MB, and {}",
+        buffers.join("; "),
+        carded.iter().filter(|c| c.0 == 0).map(|c| c.1).sum::<u64>() >> 20,
+        by.join(", ")
+    );
     let mut rows: Vec<(u64, u64, bool)> = LOOSE
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -7415,7 +7469,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         if unsized_ask {
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
-        shadow.asks[0].fetch_add(1, Ordering::Relaxed);
+        if window_census() {
+            shadow.asks[0].fetch_add(1, Ordering::Relaxed);
+        }
     };
     // The window is there already (nearly always): readers share the lock.
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
