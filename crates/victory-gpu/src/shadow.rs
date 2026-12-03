@@ -731,9 +731,18 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
 }
 
 /// The most bytes of windows outside buffers that lie in the card's memory
-/// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; 0, the
-/// default, none): one buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), no CPU's side, no
-/// copy to send and no list of changes, unlike [`window_card_most`]. The CPU
+/// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; 1024
+/// unless set, 0: none; only where the system offers such memory, Windows 11
+/// with a resizable BAR): one buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), no CPU's
+/// side, no copy to send and no list of changes, unlike [`window_card_most`].
+///
+/// Measured on a 12 GB card, Jason standing in his bedroom (5,400 to 5,700
+/// draws, the view held still): with 1024 the median frame of 38 phases is
+/// 41.75 ms (run b3) for 43.67 and 44.73 without (s2, s3); the PC's memory
+/// shared with the card goes from 7.4 to 6.4 GB and the card keeps its room
+/// (8.7 GB of 10.8 in use, the texture pass never refused). With 2048 and
+/// 4096 the card fills (9.4 and 9.8 GB) and the texture pass is refused room
+/// 8,400 and 17,000 times in a run (b4, b1): hence 1024. The CPU
 /// only writes them, as no shader is declared to write a window; if one were,
 /// its snapshot and compare would read through the bus, right but slow. In a
 /// captured frame the lists take 26 ms of the card instead of 29, the frame 32
@@ -744,7 +753,7 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+        std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024) << 20
     })
 }
 
