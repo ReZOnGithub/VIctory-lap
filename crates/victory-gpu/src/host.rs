@@ -12189,6 +12189,85 @@ fn timed_one_in(n: u32) -> bool {
     })
 }
 
+/// Diagnostics (`VICTORY_COPY_SAME_CENSUS=1`): of the bytes copied out of
+/// title memory, how many are what was copied from the same address the
+/// time before (a copy of every page copied from is kept, up to 1.5 GB of
+/// them): what comparing before copying could leave out. Every ten seconds.
+#[cfg(feature = "diagnostics")]
+mod same_census {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    const SHARDS: usize = 64;
+    static PAGES: [Mutex<Option<HashMap<usize, Box<[u8; 4096]>>>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
+    static KEPT: AtomicU64 = AtomicU64::new(0);
+    /// Bytes copied; the same as before; in 64-byte lines that are all the
+    /// same; of pages not seen before; copies.
+    static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    static SINCE: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
+
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_SAME_CENSUS").is_some())
+    }
+
+    pub(super) fn note(src: *const u8, len: usize) {
+        if !on() {
+            return;
+        }
+        COUNTS[0].fetch_add(len as u64, Relaxed);
+        COUNTS[4].fetch_add(1, Relaxed);
+        let (mut at, end) = (src as usize, src as usize + len);
+        let mut now = [0u8; 4096];
+        while at < end {
+            let page = at & !4095;
+            let (lo, hi) = (at - page, (end - page).min(4096));
+            if !super::read_into(at as *const u8, &mut now[lo..hi]) {
+                at = page + 4096;
+                continue;
+            }
+            let mut shard = PAGES[(page >> 12) % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+            let map = shard.get_or_insert_with(HashMap::new);
+            match map.get_mut(&page) {
+                Some(kept) => {
+                    let same = now[lo..hi].iter().zip(&kept[lo..hi]).filter(|(a, b)| a == b).count();
+                    COUNTS[1].fetch_add(same as u64, Relaxed);
+                    let mut line = lo.next_multiple_of(64);
+                    while line + 64 <= hi {
+                        if now[line..line + 64] == kept[line..line + 64] {
+                            COUNTS[2].fetch_add(64, Relaxed);
+                        }
+                        line += 64;
+                    }
+                    kept[lo..hi].copy_from_slice(&now[lo..hi]);
+                }
+                None => {
+                    COUNTS[3].fetch_add((hi - lo) as u64, Relaxed);
+                    if KEPT.load(Relaxed) < 384_000 {
+                        KEPT.fetch_add(1, Relaxed);
+                        let mut kept = Box::new([0u8; 4096]);
+                        kept[lo..hi].copy_from_slice(&now[lo..hi]);
+                        map.insert(page, kept);
+                    }
+                }
+            }
+            at = page + 4096;
+        }
+        let Ok(mut since) = SINCE.try_lock() else { return };
+        let (began, frame) = *since.get_or_insert_with(|| (std::time::Instant::now(), crate::frame::current()));
+        if began.elapsed().as_secs() >= 10 {
+            let frames = (crate::frame::current() - frame).max(1) as f64;
+            let c: [f64; 5] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames);
+            tracing::info!(
+                "copies out of title memory a frame (VICTORY_COPY_SAME_CENSUS): {:.1} MB in {:.0} copies; {:.1} MB the same bytes as the copy before from there, {:.1} MB in whole 64-byte lines that are the same, {:.1} MB from pages not copied from before; {} pages kept",
+                c[0] / 1e6, c[4], c[1] / 1e6, c[2] / 1e6, c[3] / 1e6, KEPT.load(Relaxed)
+            );
+            *since = Some((std::time::Instant::now(), crate::frame::current()));
+        }
+    }
+}
+
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
@@ -12202,6 +12281,10 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     if len == 0 {
         return;
+    }
+    #[cfg(feature = "diagnostics")]
+    if !title_dst {
+        same_census::note(src, len);
     }
     // A title destination that is not all mapped is left alone. Asking
     // Windows first (`VirtualQuery`) walks the page tables to the end of
