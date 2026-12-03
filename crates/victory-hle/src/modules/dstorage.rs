@@ -370,12 +370,43 @@ mod decoded {
         *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_CACHE").is_none_or(|v| v != "0"))
     }
 
-    /// The most bytes kept.
+    /// The most bytes kept: `VICTORY_DSTORAGE_CACHE_MB` if set; else 1536 MB
+    /// to begin with, and 256 MB more each time that is full while the PC
+    /// has 6 GiB and more left to commit, up to 4096 MB ([`grown`]).
+    ///
+    /// Full, the least lately asked for go, and where the title asks round
+    /// and round for more than fits they are what it asks for next: with
+    /// 1,536 MB full in a walk outside Jason's house, 33 to 65 MB a second
+    /// were let go and 1,000 to 2,000 requests a second decoded again, the
+    /// frame 66 to 146 ms (run b2).
     fn limit() -> u64 {
-        static LIMIT: OnceLock<u64> = OnceLock::new();
-        *LIMIT.get_or_init(|| {
-            std::env::var("VICTORY_DSTORAGE_CACHE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1536) << 20
-        })
+        static SET: OnceLock<Option<u64>> = OnceLock::new();
+        match SET.get_or_init(|| std::env::var("VICTORY_DSTORAGE_CACHE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok())) {
+            Some(mb) => mb << 20,
+            None => GROWN.load(Relaxed),
+        }
+    }
+
+    /// The limit where none is set, as it has grown.
+    static GROWN: AtomicU64 = AtomicU64::new(1536 << 20);
+
+    /// The limit was reached: whether it is now higher (no limit set, under
+    /// 4096 MB, and 6 GiB and more left to commit).
+    fn grown() -> bool {
+        const MOST: u64 = 4096 << 20;
+        const STEP: u64 = 256 << 20;
+        let now = GROWN.load(Relaxed);
+        if std::env::var_os("VICTORY_DSTORAGE_CACHE_MB").is_some() || now >= MOST {
+            return false;
+        }
+        if victory_gpu::commit_left().is_none_or(|left| left < 2 * FREE) {
+            return false;
+        }
+        let grew = GROWN.compare_exchange(now, (now + STEP).min(MOST), Relaxed, Relaxed).is_ok();
+        if grew {
+            tracing::info!(mb = (now + STEP).min(MOST) >> 20, "dstorage: more decoded requests are kept (the limit was full, and the PC has commit to spare)");
+        }
+        true
     }
 
     fn shard(key: &Key) -> &'static Mutex<Option<HashMap<Key, Entry>>> {
@@ -473,7 +504,7 @@ mod decoded {
                 BYTES.fetch_sub(old.bytes.len() as u64, Relaxed);
             }
         }
-        if BYTES.fetch_add(len, Relaxed) + len > limit() {
+        if BYTES.fetch_add(len, Relaxed) + len > limit() && !grown() {
             trim(limit() / 10 * 9);
         }
     }
