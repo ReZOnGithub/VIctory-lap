@@ -89,6 +89,31 @@ extern "system" fn build(this: *mut c_void, list: *mut c_void, structures: u32, 
     let real = real(BUILD, &REAL);
     let passed = passed() && real != 0;
     count(0, u64::from(structures), !passed);
+    // Diagnostics (`VICTORY_RT_PREP_CENSUS=1`): the vertex buffers of what
+    // is to be built, for the census of the dispatches that fill them. A
+    // description is 80 bytes (the fourth word: its geometries; the low half
+    // of the third: how many), a geometry 56 (vertex count in the high half
+    // of its fourth word, the vertex buffer its sixth, the stride its
+    // seventh); run e32.
+    #[cfg(feature = "diagnostics")]
+    if !descs.is_null() && victory_gpu::rt_census_on() {
+        let mut ranges = Vec::new();
+        for i in 0..structures.min(4096) as usize {
+            let mut desc = [0u64; 10];
+            if !victory_gpu::read_title(descs as usize + i * 80, bytemuck_bytes(&mut desc)) {
+                break;
+            }
+            let (geometries, n) = (desc[3] as usize, (desc[2] & 0xffff_ffff).min(64) as usize);
+            for g in 0..n {
+                let mut geometry = [0u64; 7];
+                if geometries == 0 || !victory_gpu::read_title(geometries + g * 56, bytemuck_bytes(&mut geometry)) {
+                    break;
+                }
+                ranges.push((geometry[5], (geometry[3] >> 32) * geometry[6].min(256)));
+            }
+        }
+        victory_gpu::rt_inputs_note(&ranges);
+    }
     // Diagnostics (`VICTORY_BVH_DESCS=1`): the first words of what a few
     // build calls were handed.
     #[cfg(feature = "diagnostics")]

@@ -137,6 +137,20 @@ pub fn switched(switch: &str) -> Option<bool> {
     ab::pick(switch)
 }
 
+/// Diagnostics (`VICTORY_RT_PREP_CENSUS=1`): the memory the title hands the
+/// ray-tracing structure builder as vertex buffers (address, bytes), noted
+/// by `victory-hle`; and whether the census is on.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn rt_inputs_note(ranges: &[(u64, u64)]) {
+    pipeline::rt_inputs_note(ranges);
+}
+
+/// See [`rt_inputs_note`].
+#[cfg(all(windows, feature = "diagnostics"))]
+pub fn rt_census_on() -> bool {
+    pipeline::rt_census_on()
+}
+
 /// Reads title memory at `address` into `out` without faulting; whether
 /// all of it could be read (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]

@@ -568,6 +568,85 @@ pub(crate) fn note_dispatch(this: This, groups: [u32; 3]) {
     *drops.get_or_insert_with(HashMap::new).entry(format!("CENSUS dispatch {hash} {size}")).or_default() += 1;
 }
 
+/// Diagnostics (`VICTORY_RT_PREP_CENSUS=1`): see `crate::rt_inputs_note`.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn rt_census_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_PREP_CENSUS").is_some())
+}
+
+/// The builder's vertex buffers of late: start to (end, the frame noted in).
+#[cfg(all(windows, feature = "diagnostics"))]
+static RT_INPUTS: Mutex<std::collections::BTreeMap<u64, (u64, u64)>> = Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn rt_inputs_note(ranges: &[(u64, u64)]) {
+    let frame = crate::frame::current();
+    let mut inputs = RT_INPUTS.lock().unwrap_or_else(|e| e.into_inner());
+    if inputs.len() > 50_000 {
+        inputs.retain(|_, v| frame.saturating_sub(v.1) < 300);
+    }
+    for &(at, len) in ranges {
+        if at != 0 && len != 0 {
+            inputs.insert(at, (at + len, frame));
+        }
+    }
+}
+
+/// Whether `[at, at + len)` overlaps a vertex buffer the builder was handed
+/// in the last 300 frames.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn rt_input_hit(at: u64, len: u64) -> bool {
+    let frame = crate::frame::current();
+    let inputs = RT_INPUTS.lock().unwrap_or_else(|e| e.into_inner());
+    inputs.range(..at + len.max(1)).next_back().is_some_and(|(_, &(end, noted))| end > at && frame.saturating_sub(noted) < 300)
+        || inputs.range(at..at + len.max(1)).next().is_some_and(|(_, &(_, noted))| frame.saturating_sub(noted) < 300)
+}
+
+/// Counts a dispatch of `this` by where its unordered buffer views
+/// (`stores`: address and bytes of each) point: only into the builder's
+/// vertex buffers, also elsewhere, or it has none; every ten seconds the
+/// shaders by dispatches.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn rt_census_dispatch(this: This, stores: &[(u64, u64)]) {
+    if this.is_null() {
+        return;
+    }
+    let hits = stores.iter().filter(|s| rt_input_hit(s.0, s.1)).count();
+    let which = if stores.is_empty() { 2 } else if hits == stores.len() { 0 } else if hits > 0 { 1 } else { 3 };
+    let hash = pipeline(this).shaders.first().map(|s| s.hash.clone()).unwrap_or_default();
+    static SEEN: Mutex<Option<(std::time::Instant, u64, HashMap<String, [u64; 4]>)>> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let (since, frame, map) = seen.get_or_insert_with(|| (std::time::Instant::now(), crate::frame::current(), HashMap::new()));
+    map.entry(hash).or_default()[which] += 1;
+    if since.elapsed().as_secs() >= 10 {
+        let frames = (crate::frame::current() - *frame).max(1) as f64;
+        let mut all: Vec<_> = map.drain().collect();
+        all.sort_by(|a, b| (b.1[0] + b.1[1]).cmp(&(a.1[0] + a.1[1])).then(b.1.iter().sum::<u64>().cmp(&a.1.iter().sum::<u64>())));
+        let total: [u64; 4] = all.iter().fold([0; 4], |mut t, a| {
+            for i in 0..4 {
+                t[i] += a.1[i];
+            }
+            t
+        });
+        let text: Vec<String> = all
+            .iter()
+            .take(24)
+            .map(|(h, n)| format!("{h}: {:.1} only there, {:.1} there and elsewhere, {:.1} elsewhere, {:.1} no buffer stores", n[0] as f64 / frames, n[1] as f64 / frames, n[3] as f64 / frames, n[2] as f64 / frames))
+            .collect();
+        tracing::info!(
+            "dispatches a frame by where their unordered buffer views point (VICTORY_RT_PREP_CENSUS): {:.1} only into the structure builder's vertex buffers, {:.1} there and elsewhere, {:.1} elsewhere, {:.1} with none; by shader: {}",
+            total[0] as f64 / frames,
+            total[1] as f64 / frames,
+            total[3] as f64 / frames,
+            total[2] as f64 / frames,
+            text.join(" | ")
+        );
+        *since = std::time::Instant::now();
+        *frame = crate::frame::current();
+    }
+}
+
 /// Diagnostics: whether this dispatch of `this` is one to list
 /// (`VICTORY_DISPATCH_ROOTS=<shader hash>`: its first 48 after frame 3,000).
 #[cfg(all(windows, feature = "diagnostics"))]

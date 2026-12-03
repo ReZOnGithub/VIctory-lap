@@ -3617,6 +3617,24 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         crate::pipeline::note_dispatch(self.pipeline as This, [x, y, z]);
+        // Diagnostics (`VICTORY_RT_PREP_CENSUS=1`): the unordered buffer
+        // views in its tables' first sixteen slots, for the census.
+        #[cfg(feature = "diagnostics")]
+        if crate::pipeline::rt_census_on() {
+            let mut stores: Vec<(u64, u64)> = Vec::new();
+            for root in &self.compute {
+                if let Root::Table(a) = root {
+                    for k in 0..16u64 {
+                        let Some(view) = crate::descriptor::view(a + k * 32) else { continue };
+                        let unordered = matches!(view, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..));
+                        if unordered && let Some(range) = crate::descriptor::host::buffer_range(&view) {
+                            stores.push(range);
+                        }
+                    }
+                }
+            }
+            crate::pipeline::rt_census_dispatch(self.pipeline as This, &stores);
+        }
         // Diagnostics (`VICTORY_DISPATCH_ROOTS=<shader hash>`): what the
         // first 48 dispatches of that shader after frame 3,000 were given:
         // root views with their buffers, and the first slots of its tables.
