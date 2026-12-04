@@ -31,6 +31,37 @@ fn cpu_sets() -> Vec<(u32, u8, u8)> {
     sets
 }
 
+/// The processors of group 0 that share each last-level (level 3) cache, a
+/// mask each (none known: empty).
+fn l3_masks() -> Vec<usize> {
+    use windows_sys::Win32::System::SystemInformation::{GetLogicalProcessorInformationEx, RelationCache, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX};
+    let mut masks = Vec::new();
+    let mut bytes = 0u32;
+    // SAFETY: a size query, then the call into a buffer of that size.
+    unsafe { GetLogicalProcessorInformationEx(RelationCache, std::ptr::null_mut(), &mut bytes) };
+    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+    // SAFETY: as above; the buffer holds `bytes` bytes, aligned for the records.
+    let ok = unsafe { GetLogicalProcessorInformationEx(RelationCache, buffer.as_mut_ptr().cast(), &mut bytes) };
+    let mut at = 0usize;
+    while ok != 0 && at + size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>() <= bytes as usize {
+        // SAFETY: a record inside the buffer; each says its own size.
+        let info = unsafe { &*(buffer.as_ptr().cast::<u8>().add(at).cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>()) };
+        if info.Size == 0 {
+            break;
+        }
+        if info.Relationship == RelationCache {
+            // SAFETY: a cache record (asked for), with at least its first group mask.
+            let cache = unsafe { &info.Anonymous.Cache };
+            let mask = unsafe { cache.Anonymous.GroupMask };
+            if cache.Level == 3 && mask.Group == 0 && !masks.contains(&mask.Mask) {
+                masks.push(mask.Mask);
+            }
+        }
+        at += info.Size as usize;
+    }
+    masks
+}
+
 /// The bytes of the last-level cache each processor set of group 0 shares,
 /// by set id (none known: empty).
 fn l3_of_sets() -> Vec<(u32, u32)> {
@@ -570,6 +601,79 @@ struct TitleThread {
     handle: usize,
     set: i32,
     given: i32,
+    /// The processors the title keeps it on, and those given here last
+    /// ([`title_processors`]).
+    mask: usize,
+    mask_given: usize,
+}
+
+/// `GROUP_AFFINITY`.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct GroupAffinity {
+    mask: usize,
+    group: u16,
+    reserved: [u16; 3],
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetThreadGroupAffinity(thread: *mut std::ffi::c_void, affinity: *mut GroupAffinity) -> i32;
+    fn SetThreadGroupAffinity(thread: *mut std::ffi::c_void, affinity: *const GroupAffinity, before: *mut GroupAffinity) -> i32;
+}
+
+/// The processors `thread` may run on (group 0's), 0 if it cannot be asked.
+fn processors_of(thread: usize) -> usize {
+    let mut affinity = GroupAffinity::default();
+    // SAFETY: a handle kept open and room for the answer.
+    if unsafe { GetThreadGroupAffinity(thread as _, &mut affinity) } != 0 { affinity.mask } else { 0 }
+}
+
+/// How [`title_processors`] places the title's threads.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Placing {
+    /// On the processors the title keeps them on.
+    AsSet,
+    /// On any.
+    Free,
+    /// On all the processors of the last-level caches theirs lie in.
+    Caches,
+}
+
+/// Gives each of `title` the processors it may run on, as `placing` says. A thread whose processors are not the ones
+/// given here last has the title's own word since. How many are not where the
+/// title put them.
+fn title_processors(title: &mut [TitleThread], placing: Placing) -> usize {
+    static CACHES: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+    let caches = CACHES.get_or_init(l3_masks);
+    static ALL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let all = *ALL.get_or_init(|| {
+        let n = std::thread::available_parallelism().map_or(1, |n| n.get()).min(usize::BITS as usize);
+        if n >= usize::BITS as usize { usize::MAX } else { (1usize << n) - 1 }
+    });
+    let mut moved = 0;
+    for thread in title.iter_mut() {
+        let has = processors_of(thread.handle);
+        if has == 0 {
+            continue;
+        }
+        if has != thread.mask_given {
+            thread.mask = has;
+        }
+        let want = match placing {
+            Placing::AsSet => thread.mask,
+            Placing::Free => all,
+            Placing::Caches => caches.iter().filter(|c| *c & thread.mask != 0).fold(thread.mask, |m, c| m | c) & all,
+        };
+        if want != has {
+            let affinity = GroupAffinity { mask: want, group: 0, reserved: [0; 3] };
+            // SAFETY: a handle kept open; a mask of this PC's processors.
+            unsafe { SetThreadGroupAffinity(thread.handle as _, &affinity, std::ptr::null_mut()) };
+        }
+        thread.mask_given = want;
+        moved += usize::from(want != thread.mask);
+    }
+    moved
 }
 
 #[link(name = "ntdll")]
@@ -610,7 +714,47 @@ pub(crate) fn settle_title() {
             let mut round = 0u32;
             let mut boosted = None;
             let mut wake_boost = None;
+            let mut freed: Option<Placing> = None;
             loop {
+                // Where the title's threads may run. The title keeps them on
+                // processors of its choosing, as on the console (its calls
+                // of `SetThreadGroupAffinity` reach the system as they are):
+                // on this PC's sixteen, eight threads on processors 0 to 7,
+                // eleven, its main thread among them, on the five from 8 to
+                // 12, one on 13 alone, and none ever on 14 and 15 (run af1).
+                // In heavy frames each is given all the processors of the
+                // last-level caches its own lie in (here 8 to 15 for the
+                // second lot): Jason standing in his bedroom, 7,630 to 8,110
+                // draws a frame, so against as the title set them (A/B run
+                // wd1, 50 pairs of 7 s phases): the frame's median -0.76
+                // +-0.22 ms, its mean -1.08 +-0.64. On any processor at all
+                // was worse than the title's own choice: +0.53 +-0.14 ms, the
+                // process 14.7 ms a frame more work (A/B run up1): its
+                // threads then leave the cache their data is in.
+                // `VICTORY_TITLE_PINS=set`: as the title set them, always.
+                // (Diagnostics, in an A/B run's phases: `VICTORY_TITLE_UNPIN`
+                // on any processor, `VICTORY_TITLE_WIDEN` the caches'.)
+                static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                #[allow(unused_mut)]
+                let mut placing = if !*AS_SET.get_or_init(|| std::env::var("VICTORY_TITLE_PINS").is_ok_and(|v| v.trim() == "set")) && crate::host::heavy_frames() {
+                    Placing::Caches
+                } else {
+                    Placing::AsSet
+                };
+                #[cfg(feature = "diagnostics")]
+                match (crate::ab::pick("VICTORY_TITLE_UNPIN"), crate::ab::pick("VICTORY_TITLE_WIDEN")) {
+                    (None, None) => {}
+                    (Some(true), _) => placing = Placing::Free,
+                    (_, Some(true)) => placing = Placing::Caches,
+                    _ => placing = Placing::AsSet,
+                }
+                if freed != Some(placing) || round % 8 == 1 {
+                    let moved = title_processors(&mut title, placing);
+                    if freed != Some(placing) && !title.is_empty() {
+                        tracing::info!(?placing, moved, threads = title.len(), "the title's threads' processors (VICTORY_TITLE_PINS)");
+                    }
+                    freed = Some(placing);
+                }
                 settle_boost_by_frames(&mut boosted, round % 8 == 1);
                 // (By the frames of late too, in every build.)
                 process_class();
@@ -707,7 +851,8 @@ fn title_threads(title: &mut Vec<TitleThread>, others: &mut Vec<u32>) -> usize {
             let mut start = 0usize;
             if NtQueryInformationThread(thread, START, (&raw mut start).cast(), 8, std::ptr::null_mut()) >= 0 && in_title_image(start) {
                 let set = GetThreadPriority(thread);
-                title.push(TitleThread { id, handle: thread as usize, set, given: set });
+                let mask = processors_of(thread as usize);
+                title.push(TitleThread { id, handle: thread as usize, set, given: set, mask, mask_given: mask });
                 new += 1;
             } else {
                 others.push(id);
