@@ -278,6 +278,81 @@ pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
     if wait_resident() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
 }
 
+/// Diagnostics: in an A/B run's phases that name `VICTORY_PROBE_CARD` every
+/// submission is followed on `queue` by a copy of `VICTORY_PROBE_CARD_MB`
+/// megabytes (16) inside the card's memory: work for the card and none for
+/// the processors. What it adds to the frame, against what the copy takes
+/// (said once in the log), says how much of the card's time is on the
+/// frame's path.
+#[cfg(feature = "diagnostics")]
+unsafe fn card_probe(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
+    struct Probe(ID3D12CommandList, #[allow(dead_code)] (ID3D12CommandAllocator, [ID3D12Resource; 2]));
+    // SAFETY: D3D12 objects are free-threaded.
+    unsafe impl Send for Probe {}
+    unsafe impl Sync for Probe {}
+    static PROBE: std::sync::OnceLock<Option<Probe>> = std::sync::OnceLock::new();
+    if crate::ab::pick("VICTORY_PROBE_CARD") != Some(true) {
+        return;
+    }
+    let probe = PROBE.get_or_init(|| {
+        let mb = std::env::var("VICTORY_PROBE_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(16).clamp(1, 1024);
+        let made = (|| -> windows::core::Result<Probe> {
+            // SAFETY: plain object creation; the list's objects are kept.
+            unsafe {
+                let buffer = || -> windows::core::Result<ID3D12Resource> {
+                    let mut made: Option<ID3D12Resource> = None;
+                    device.CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: mb << 20,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut made,
+                    )?;
+                    made.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+                };
+                let (from, to) = (buffer()?, buffer()?);
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                list.CopyBufferRegion(&to, 0, &from, 0, mb << 20);
+                list.Close()?;
+                let list: ID3D12CommandList = list.cast()?;
+                // How long the card takes for it: 32 of them, waited for.
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+                let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None)?;
+                let mut took = [0.0f64; 2];
+                for (round, took) in took.iter_mut().enumerate() {
+                    let began = std::time::Instant::now();
+                    for _ in 0..32 {
+                        queue.ExecuteCommandLists(&[Some(list.clone())]);
+                    }
+                    queue.Signal(&fence, round as u64 + 1)?;
+                    fence.SetEventOnCompletion(round as u64 + 1, event)?;
+                    windows::Win32::System::Threading::WaitForSingleObject(event, 5000);
+                    *took = began.elapsed().as_secs_f64() * 1000.0 / 32.0;
+                }
+                let _ = windows::Win32::Foundation::CloseHandle(event);
+                tracing::info!("VICTORY_PROBE_CARD: a copy of {mb} MB inside the card's memory after every submission; one takes the card {:.3} ms ({:.3} the first round, behind what was queued)", took[1], took[0]);
+                Ok(Probe(list, (allocator, [from, to])))
+            }
+        })();
+        made.map_err(|e| tracing::warn!(error = %e, "VICTORY_PROBE_CARD: not made")).ok()
+    });
+    if let Some(probe) = probe {
+        // SAFETY: a closed list whose objects are kept; run any number of times.
+        unsafe { queue.ExecuteCommandLists(&[Some(probe.0.clone())]) };
+    }
+}
+
 /// A queue of its own that new memory is waited for with ([`mapped`]).
 struct Aside {
     queue: ID3D12CommandQueue,
@@ -8465,6 +8540,8 @@ impl Host {
                             host.queue.ExecuteCommandLists(&lists[from..to]);
                             from = to;
                         }
+                        #[cfg(feature = "diagnostics")]
+                        card_probe(&host.device, &host.queue);
                         host.queue.Signal(&host.fence, value)
                     };
                     // Sent: the lists' counts of records still to run go
@@ -8486,6 +8563,8 @@ impl Host {
                         self.queue.ExecuteCommandLists(&lists[from..to]);
                         from = to;
                     }
+                    #[cfg(feature = "diagnostics")]
+                    card_probe(&self.device, &self.queue);
                     self.queue.Signal(&self.fence, value)
                 };
                 awake::sent(&self.device);
