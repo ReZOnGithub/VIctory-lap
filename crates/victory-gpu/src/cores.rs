@@ -279,32 +279,24 @@ fn ask(what: &str, from: u32) {
             Some("2") => 3,
             _ => 2,
         });
-        // Diagnostics: known by its level where the priorities change
-        // while the title runs ([`settle_boost`]).
+        // Known by its level where the priorities change while the title
+        // runs: by the frames of late ([`settle_boost_by_frames`]), or in an
+        // A/B run of diagnostics builds ([`settle_boost`]).
         #[cfg(feature = "diagnostics")]
-        if boost_changes() {
-            use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_SET_LIMITED_INFORMATION};
+        let changes = boost_by_frames() || boost_changes();
+        #[cfg(not(feature = "diagnostics"))]
+        let changes = boost_by_frames();
+        if changes {
             // SAFETY: our own thread; the handle stays open.
             let thread = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
             if !thread.is_null() {
                 BOOSTED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, from, upto));
             }
         }
-        if from <= upto {
+        if from <= upto && !(boost_by_frames() && crate::host::heavy_frames()) {
             use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-            // How far above (`VICTORY_BOOST_LEVEL`: 1 above normal, the
-            // default; 2 highest; 15 time critical). The title sets its own
-            // threads' priorities, above normal among them: a thread of ours
-            // woken for a share of a submission's work began it 0.5 to 1 ms
-            // late at the boat (timeline tl1), some 47 times a frame.
-            static LEVEL: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
-            let level = *LEVEL.get_or_init(|| match std::env::var("VICTORY_BOOST_LEVEL").ok().as_deref() {
-                Some("2") => 2,
-                Some("15") => 15,
-                _ => 1,
-            });
             // SAFETY: the calling thread's own priority.
-            unsafe { SetThreadPriority(GetCurrentThread(), level) };
+            unsafe { SetThreadPriority(GetCurrentThread(), boost_level()) };
         }
     }
     if stage() < from {
@@ -593,7 +585,7 @@ unsafe extern "system" {
 /// 87 to 90 ms and then one of 0, every 57 frames).
 pub(crate) fn settle_title() {
     static STARTED: std::sync::Once = std::sync::Once::new();
-    if title_priorities() == TitlePriorities::AsSet && !changed_ever() {
+    if title_priorities() == TitlePriorities::AsSet && !changed_ever() && !boost_by_frames() {
         return;
     }
     STARTED.call_once(|| {
@@ -603,7 +595,9 @@ pub(crate) fn settle_title() {
             let mut was = None;
             let mut said = false;
             let mut round = 0u32;
+            let mut boosted = None;
             loop {
+                settle_boost_by_frames(&mut boosted, round % 8 == 1);
                 let asked = title_priorities();
                 let changed = was != Some(asked);
                 was = Some(asked);
@@ -859,10 +853,74 @@ pub(crate) fn settle_switched() {
     }
 }
 
-/// Diagnostics: our threads that asked ([`ask`]), each with its level and
-/// the level up to which threads are above normal by `VICTORY_BOOST`.
-#[cfg(feature = "diagnostics")]
+/// Our threads that asked ([`ask`]), each with its level and the level up
+/// to which threads are above normal by `VICTORY_BOOST`.
 static BOOSTED: std::sync::Mutex<Vec<(usize, u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// How far above normal a thread of ours runs that does (`VICTORY_BOOST_LEVEL`:
+/// 1 above normal, the default; 2 highest; 15 time critical). The title sets
+/// its own threads' priorities, above normal among them: a thread of ours
+/// woken for a share of a submission's work began it 0.5 to 1 ms late at the
+/// boat (timeline tl1), some 47 times a frame.
+fn boost_level() -> i32 {
+    static LEVEL: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| match std::env::var("VICTORY_BOOST_LEVEL").ok().as_deref() {
+        Some("2") => 2,
+        Some("15") => 15,
+        _ => 1,
+    })
+}
+
+/// Whether our threads are above normal in light frames only (`VICTORY_BOOST`
+/// unset; set, it says which are, whatever the frames).
+///
+/// Above normal they are ahead of the title's threads, which are held to
+/// "above normal" at most in light frames ([`title_priorities`]): at the
+/// title's boat mission the frame was 3.1 ms longer without that (A/B run
+/// ab_g38). In heavy frames the title's threads run at normal, and so do
+/// the eight that translate its lists, which are the ones behind there:
+/// with ours above them the frame was longer. Jason standing in his bedroom
+/// (5,400 to 5,600 draws a frame), none of ours above normal against as
+/// before: the frame's median -0.86 +-0.19 ms, its mean -0.47 +-0.20, the
+/// process 16.3 +-2.1 ms a frame less work (A/B run bn1, 46 pairs of 7 s
+/// phases). The translating threads above the title's instead: +0.56 +-0.19
+/// (run bl1).
+fn boost_by_frames() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BOOST").is_none())
+}
+
+/// Our threads' priorities as the frames of late ask ([`boost_by_frames`]):
+/// at normal in heavy frames, as `VICTORY_BOOST`'s levels say in light ones.
+/// `was`: what was given last; `again`: given again although nothing changed
+/// (threads that began since). Called by the thread that keeps the title's
+/// threads' priorities, four times a second.
+fn settle_boost_by_frames(was: &mut Option<bool>, again: bool) {
+    use windows_sys::Win32::System::Threading::SetThreadPriority;
+    if !boost_by_frames() {
+        return;
+    }
+    // (An A/B run that changes them itself: its word.)
+    #[cfg(feature = "diagnostics")]
+    if boost_changes() {
+        return;
+    }
+    let heavy = crate::host::heavy_frames();
+    let changed = *was != Some(heavy);
+    if !changed && !again {
+        return;
+    }
+    *was = Some(heavy);
+    let threads = BOOSTED.lock().unwrap_or_else(|e| e.into_inner());
+    for &(thread, from, upto) in threads.iter() {
+        let priority = if !heavy && from <= upto { boost_level() } else { 0 };
+        // SAFETY: a handle kept open.
+        unsafe { SetThreadPriority(thread as _, priority) };
+    }
+    if changed {
+        tracing::info!(heavy, threads = threads.len(), "our threads' priorities by the frames of late (VICTORY_BOOST unset): above normal in light frames only");
+    }
+}
 
 /// Diagnostics: whether our threads' priorities change while the title
 /// runs: `VICTORY_AB` names `VICTORY_BOOST_LISTS` (the threads that
