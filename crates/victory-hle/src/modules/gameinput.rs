@@ -1191,8 +1191,16 @@ mod host {
                 return None;
             }
             self.empty_until[slot] = None;
+            // A scripted run (`VICTORY_KEYS`) goes by its script alone: the
+            // first pad is there, with nothing of its own held. A pad left
+            // connected with a button down (a GameSir pad's receiver went on
+            // reporting A held after the pad was off, the same packet for
+            // good) held that button through the whole run: the title's
+            // start screen waits for A to be pressed anew, saw it held from
+            // the first frame, and the run never left it (run hs1: 11 draws
+            // a frame to its end).
             #[allow(unused_mut)]
-            let mut pad = convert(&state.Gamepad);
+            let mut pad = if slot == 0 && has_script() { convert(&XINPUT_GAMEPAD::default()) } else { convert(&state.Gamepad) };
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
@@ -1281,6 +1289,12 @@ mod host {
             .filter(|&&(from, to, _)| (from..to).contains(&now))
             .map(|&(_, _, vk)| vk)
             .collect()
+    }
+
+    /// Whether the run has scripted keys (`VICTORY_KEYS` names any).
+    fn has_script() -> bool {
+        static HAS: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_KEYS").is_ok_and(|v| v.contains(':')));
+        *HAS
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
