@@ -456,7 +456,8 @@ enum TitlePriorities {
 /// [`TitlePriorities`] of this run: `VICTORY_TITLE_PRIORITY_MOST=<n>` (no
 /// title thread above priority `n`: 1 is above normal, 0 normal),
 /// `VICTORY_TITLE_PRIORITY_MOST=flat` (all at normal), or
-/// `VICTORY_TITLE_PRIORITY_MOST=set` (as the title set them). Unset: 1.
+/// `VICTORY_TITLE_PRIORITY_MOST=set` (as the title set them). Unset: 1 in
+/// light frames, 0 in heavy ones.
 ///
 /// The title gives some of its threads priorities above normal, a few the
 /// highest there are. On the console they have the title's cores to
@@ -476,6 +477,12 @@ enum TitlePriorities {
 /// 32.9, 33.2 and 34.6 ms.) What the title plays was recorded through run
 /// ab_g42 (`VICTORY_AUDIO_CAPTURE`): no gap in it in either kind of phase.
 ///
+/// In heavy frames it is the other way round: with Jason standing in his
+/// bedroom (5,600 draws a frame) none above 0 made the frame 41.09 ms
+/// against 41.83 with none above 1, 43.48 as the title set them (run tp1,
+/// 15 phases of 7 s each): there the threads that translate the title's
+/// lists are the ones behind, and the title's above them take theirs.
+///
 /// In an A/B run of diagnostics builds that names `VICTORY_TITLE_PA` or
 /// `VICTORY_TITLE_PB`, by the two together: neither as set, A alone none
 /// above 1, B alone none above 0, both flat.
@@ -489,13 +496,21 @@ fn title_priorities() -> TitlePriorities {
             (true, true) => TitlePriorities::Flat,
         };
     }
-    static ASKED: std::sync::OnceLock<TitlePriorities> = std::sync::OnceLock::new();
-    *ASKED.get_or_init(|| match std::env::var("VICTORY_TITLE_PRIORITY_MOST").ok().as_deref().map(str::trim) {
-        Some("set") => TitlePriorities::AsSet,
-        Some("flat") => TitlePriorities::Flat,
-        Some(n) => n.parse().map_or(TitlePriorities::Most(1), |n: i32| TitlePriorities::Most(n.clamp(-2, 15))),
-        None => TitlePriorities::Most(1),
-    })
+    // (Diagnostics: none above 0 against none above 1, in an A/B run that
+    // names `VICTORY_TITLE_PC`.)
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_TITLE_PC") {
+        return TitlePriorities::Most(i32::from(!on));
+    }
+    static ASKED: std::sync::OnceLock<Option<TitlePriorities>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("VICTORY_TITLE_PRIORITY_MOST").ok().as_deref().map(str::trim) {
+        Some("set") => Some(TitlePriorities::AsSet),
+        Some("flat") => Some(TitlePriorities::Flat),
+        Some(n) => Some(n.parse().map_or(TitlePriorities::Most(1), |n: i32| TitlePriorities::Most(n.clamp(-2, 15)))),
+        None => None,
+    });
+    // Unset: by the frames of late (`crate::host::heavy_frames`).
+    asked.unwrap_or_else(|| TitlePriorities::Most(i32::from(!crate::host::heavy_frames())))
 }
 
 #[link(name = "ntdll")]
@@ -702,7 +717,7 @@ fn title_given(title: &mut [TitleThread], asked: TitlePriorities) -> usize {
 /// title's threads are looked for although nothing is asked yet).
 fn changed_ever() -> bool {
     #[cfg(feature = "diagnostics")]
-    if crate::ab::bit("VICTORY_TITLE_PA").is_some() || crate::ab::bit("VICTORY_TITLE_PB").is_some() {
+    if crate::ab::bit("VICTORY_TITLE_PA").is_some() || crate::ab::bit("VICTORY_TITLE_PB").is_some() || crate::ab::bit("VICTORY_TITLE_PC").is_some() {
         return true;
     }
     false

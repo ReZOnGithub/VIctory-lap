@@ -4856,7 +4856,8 @@ pub(crate) fn joins() -> (usize, usize) {
 
 /// Whether the frames of late were heavy ones: 4,500 draws a frame and more
 /// over the last sixteen (4,000 and more once they were), for
-/// `VICTORY_JOIN_PARTS=auto`.
+/// `VICTORY_JOIN_PARTS=auto` and the title's threads' priorities
+/// (`crate::cores`).
 ///
 /// How many parts are best prepared together goes by the scene. At the
 /// title's boat mission (3,500 draws a frame) 2 at most made the frame 0.87
@@ -4865,7 +4866,7 @@ pub(crate) fn joins() -> (usize, usize) {
 /// 5,700 draws) 8 made it 0.50 +-0.16 ms shorter than 2, and the process
 /// worked 4.0 +-1.9 ms a frame less (A/B run jp1): the thread that prepares
 /// is the one behind there, and prepares less often.
-fn heavy_frames() -> bool {
+pub(crate) fn heavy_frames() -> bool {
     use std::sync::atomic::{AtomicBool, AtomicU64};
     static AT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     static HEAVY: AtomicBool = AtomicBool::new(false);
@@ -4879,7 +4880,7 @@ fn heavy_frames() -> bool {
         let heavy = a_frame >= if was { 4000 } else { 4500 };
         if heavy != was {
             HEAVY.store(heavy, Ordering::Relaxed);
-            tracing::info!(draws = a_frame, "parts of a frame prepared together (VICTORY_JOIN_PARTS=auto): {} at most now", if heavy { 8 } else { 2 });
+            tracing::info!(draws = a_frame, "frames are {} now (what goes by that: VICTORY_JOIN_PARTS=auto, the title's threads' priorities)", if heavy { "heavy" } else { "light" });
         }
     }
     HEAVY.load(Ordering::Relaxed)
