@@ -212,6 +212,7 @@ unsafe impl Send for Memory {}
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 
 /// What a draw binds.
+#[derive(Clone, Copy)]
 pub(crate) struct Ready {
     pub(crate) directory: u64,
     pub(crate) faults: u64,
@@ -313,6 +314,7 @@ impl Memory {
             return None;
         }
         self.copies.push(shadow);
+        COPIES_MADE.store(self.copies.len() as u64, std::sync::atomic::Ordering::Release);
         let n = self.copies.len() - 1;
         self.numbers.insert(key, n);
         Some(n)
@@ -907,12 +909,39 @@ pub(crate) fn ready(
     use_: Use,
     threads: Option<[u32; 3]>,
 ) -> Option<Ready> {
+    let frame = crate::frame::current();
+    // A dispatch this list has had made ready before, with nothing new to
+    // show it since: what it binds is what it bound ([`ready_memo`]).
+    let heap_key = std::ptr::from_ref(heap) as usize;
+    let memo = ready_memo().then(|| {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (addresses, written, constants, threads, heap_key, frame).hash(&mut h);
+        (match use_ {
+            Use::Reads => 0u8,
+            Use::Builds { back: false } => 1,
+            Use::Builds { back: true } => 2,
+        })
+        .hash(&mut h);
+        COPIES_MADE.load(std::sync::atomic::Ordering::Acquire).hash(&mut h);
+        // (A key no texture's address and none of the keys below is.)
+        (h.finish() >> 4) as usize | 0x5 << 60
+    });
+    if let Some(key) = memo
+        && list.used(key)
+        && let Some(ready) = BOUND.with_borrow(|b| b.iter().find(|(heap, _)| *heap == heap_key).map(|(_, ready)| *ready))
+    {
+        SPARED[usize::from(use_ != Use::Reads)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Some(ready);
+    }
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         *guard = Memory::new();
     }
     let m = guard.as_mut()?;
-    let frame = crate::frame::current();
+    for (uses, spared) in m.stats.uses.iter_mut().zip(&SPARED) {
+        *uses += spared.swap(0, std::sync::atomic::Ordering::Relaxed);
+    }
     if m.frame != frame {
         m.frame = frame;
         m.refused.clear();
@@ -1017,7 +1046,11 @@ pub(crate) fn ready(
         match crate::shadow::in_buffer(at, 1) {
             Some(_) => {
                 m.ready(at, 1);
-                m.named_in_upload(at);
+                // (Once a list and block of upload memory: every address
+                // named in a block had the whole block gone through.)
+                if crate::upload::block(at as usize).is_none_or(|(from, _)| list.first_use(usize::MAX - (7 << 33) - (from >> 12 & 0xFFFF_FFFF))) {
+                    m.named_in_upload(at);
+                }
                 came[3] += held(m).saturating_sub(before);
             }
             None => {
@@ -1067,11 +1100,57 @@ pub(crate) fn ready(
         m.dump.walked(addresses);
     }
     let directory = &m.directory.1;
-    Some(Ready {
+    let ready = Ready {
         directory: directory.gpu(directory.span().0),
         faults: m.faults.2,
         base,
-    })
+    };
+    // Remembered only with the copies as they were when it was asked for
+    // (one made meanwhile, here or by another list, has this list bring it
+    // up to date the next time).
+    if let Some(key) = memo
+        && m.copies.len() as u64 == COPIES_MADE.load(std::sync::atomic::Ordering::Acquire)
+    {
+        list.first_use(key);
+        BOUND.with_borrow_mut(|b| match b.iter_mut().find(|(heap, _)| *heap == heap_key) {
+            Some(bound) => bound.1 = ready,
+            None => {
+                if b.len() >= 16 {
+                    b.clear();
+                }
+                b.push((heap_key, ready));
+            }
+        });
+    }
+    Some(ready)
+}
+
+/// The numbered copies there are ([`Memory`]'s `copies`), for [`ready`]'s
+/// look before the lock.
+static COPIES_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Dispatches answered before the lock since the last one that took it:
+/// those that read, those that build (added to the counts there).
+static SPARED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+thread_local! {
+    /// What [`ready`] gave this thread last, by view heap.
+    static BOUND: std::cell::RefCell<Vec<(usize, Ready)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether a dispatch that a list has had made ready before, with the same
+/// arguments in the same frame and no copy made since, is answered without
+/// the module's lock (`VICTORY_READY_MEMO=0`: each takes it; A/B-able).
+///
+/// Everything [`ready`] does for such a dispatch it has done: what its
+/// arguments name is noted once a list, and what it binds does not change.
+/// The structure builder dispatches some 250 times a frame, from several
+/// threads, hundreds of them with the arguments of the one before; each
+/// took the one lock for all of it: with ray tracing on at Jason's house
+/// the translating threads waited 34 ms a frame for it and spent as much
+/// again getting it (profile rt2).
+fn ready_memo() -> bool {
+    crate::toggled!("VICTORY_READY_MEMO")
 }
 
 /// `VICTORY_BVH_TRACE=1`: the sizes the builder is asked for (its program of
