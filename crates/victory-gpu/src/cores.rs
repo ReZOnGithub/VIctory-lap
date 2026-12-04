@@ -405,9 +405,10 @@ fn set_by(switch: &'static str, priority: i32, off: i32, usual: bool) {
     }
 }
 
-/// The process's priority class: above normal with `VICTORY_PROCESS_ABOVE=1`
-/// (off unless set; in an A/B run of diagnostics builds that names the
-/// switch: while it is on), so that its threads, the title's among them,
+/// The process's priority class: above normal in heavy frames
+/// (`VICTORY_PROCESS_ABOVE=1`: always; `=0`: never; in an A/B run of
+/// diagnostics builds that names the switch: while it is on), so that its
+/// threads, the title's among them,
 /// come before those of other programs at normal priority. A browser and a
 /// chat program open beside the title cost 1.5 fps and more at its boat
 /// mission, and from run to run a frame was 2 ms longer or shorter by what
@@ -416,19 +417,31 @@ fn set_by(switch: &'static str, priority: i32, off: i32, usual: bool) {
 pub(crate) fn process_class() {
     use windows_sys::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, NORMAL_PRIORITY_CLASS, SetPriorityClass};
     static WAS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
-    static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SET: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    static EVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     #[cfg(feature = "diagnostics")]
     let picked = crate::ab::pick("VICTORY_PROCESS_ABOVE");
     #[cfg(not(feature = "diagnostics"))]
     let picked: Option<bool> = None;
-    let on = picked.unwrap_or_else(|| *SET.get_or_init(|| std::env::var_os("VICTORY_PROCESS_ABOVE").is_some_and(|v| v == "1")));
+    // Unset: above normal in heavy frames. There the title's threads and
+    // ours all run at normal ([`title_priorities`], [`boost_by_frames`]),
+    // level with every other program's: a plain run of Jason's bedroom at
+    // night (wb2) had two stretches, two minutes and half a minute, of frames
+    // of 100 to 460 ms at nine in ten with the process working no more than
+    // in the others (600 to 660 ms a frame): it was not given its
+    // processors. Above normal as a whole it is ahead of the rest again,
+    // and its own threads are still level with one another. (With nothing
+    // beside it the class changes nothing: A/B run pa1, +0.06 +-0.19 ms.)
+    let set = *SET.get_or_init(|| std::env::var("VICTORY_PROCESS_ABOVE").ok().map(|v| v.trim() == "1"));
+    let on = picked.or(set).unwrap_or_else(crate::host::heavy_frames);
     if WAS.swap(u8::from(on), std::sync::atomic::Ordering::Relaxed) == u8::from(on) {
         return;
     }
-    // (Left as it was found if the switch was never on.)
-    if !on && picked.is_none() {
+    // (Left as it was found if it was never above normal.)
+    if !on && !EVER.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
+    EVER.store(true, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: our own process.
     let ok = unsafe { SetPriorityClass(GetCurrentProcess(), if on { ABOVE_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS }) };
     tracing::info!(above_normal = on, ok = ok != 0, "the process's priority class (VICTORY_PROCESS_ABOVE)");
@@ -596,8 +609,38 @@ pub(crate) fn settle_title() {
             let mut said = false;
             let mut round = 0u32;
             let mut boosted = None;
+            let mut wake_boost = None;
             loop {
                 settle_boost_by_frames(&mut boosted, round % 8 == 1);
+                // (By the frames of late too, in every build.)
+                process_class();
+                // The system's own lift of a thread's priority when its wait
+                // ends is off for the whole process in heavy frames
+                // (`VICTORY_WAKE_BOOST=1`: left on; in an A/B run of
+                // diagnostics builds that names `VICTORY_NO_WAKE_BOOST`, as
+                // its phase says). With every processor busy and everything
+                // at one priority, a thread lifted as it wakes takes the
+                // processor of one at work. Jason standing in his bedroom,
+                // off against on (A/B run wb1, 50 pairs of 7 s phases): the
+                // frame's median -0.33 +-0.16 ms, its mean -0.16 +-0.15, the
+                // process 4.6 +-2.3 ms a frame less work.
+                static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                #[allow(unused_mut)]
+                let mut off = !*KEPT.get_or_init(|| std::env::var_os("VICTORY_WAKE_BOOST").is_some_and(|v| v == "1")) && crate::host::heavy_frames();
+                #[cfg(feature = "diagnostics")]
+                if let Some(asked) = crate::ab::pick("VICTORY_NO_WAKE_BOOST") {
+                    off = asked;
+                }
+                if wake_boost != Some(off) {
+                    wake_boost = Some(off);
+                    // SAFETY: this process's own setting.
+                    unsafe {
+                        windows_sys::Win32::System::Threading::SetProcessPriorityBoost(
+                            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                            i32::from(off),
+                        );
+                    }
+                }
                 let asked = title_priorities();
                 let changed = was != Some(asked);
                 was = Some(asked);
