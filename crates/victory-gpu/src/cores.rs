@@ -293,7 +293,7 @@ fn ask(what: &str, from: u32) {
                 BOOSTED.lock().unwrap_or_else(|e| e.into_inner()).push((thread as usize, from, upto));
             }
         }
-        if from <= upto && !(boost_by_frames() && crate::host::heavy_frames()) {
+        if from <= upto && !(boost_by_frames() && from != 1 && crate::host::heavy_frames()) {
             use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
             // SAFETY: the calling thread's own priority.
             unsafe { SetThreadPriority(GetCurrentThread(), boost_level()) };
@@ -934,11 +934,12 @@ fn boost_by_frames() -> bool {
 }
 
 /// Our threads' priorities as the frames of late ask ([`boost_by_frames`]):
-/// at normal in heavy frames, as `VICTORY_BOOST`'s levels say in light ones.
+/// in heavy frames at normal but for the few a frame waits for one by one,
+/// as `VICTORY_BOOST`'s levels say in light ones.
 /// `was`: what was given last; `again`: given again although nothing changed
 /// (threads that began since). Called by the thread that keeps the title's
 /// threads' priorities, four times a second.
-fn settle_boost_by_frames(was: &mut Option<bool>, again: bool) {
+fn settle_boost_by_frames(was: &mut Option<(bool, bool)>, again: bool) {
     use windows_sys::Win32::System::Threading::SetThreadPriority;
     if !boost_by_frames() {
         return;
@@ -949,14 +950,26 @@ fn settle_boost_by_frames(was: &mut Option<bool>, again: bool) {
         return;
     }
     let heavy = crate::host::heavy_frames();
-    let changed = *was != Some(heavy);
+    // In heavy frames the threads a frame waits for one by one (the one
+    // that prepares submissions, the sending, relaying and settling ones,
+    // the heaps' two) stay above normal: it is the many that share their
+    // work whose place above the translating threads cost the frame. Those
+    // six above normal against all level (A/B run bo1, 7,650 to 8,180 draws
+    // a frame, 50 pairs): the frame's median -0.59 +-0.21 ms. (Diagnostics:
+    // level too in an A/B run's phases that name `VICTORY_BOOST_ONES` and
+    // have it off.)
+    #[cfg(feature = "diagnostics")]
+    let ones = crate::ab::pick("VICTORY_BOOST_ONES") != Some(false);
+    #[cfg(not(feature = "diagnostics"))]
+    let ones = true;
+    let changed = *was != Some((heavy, ones));
     if !changed && !again {
         return;
     }
-    *was = Some(heavy);
+    *was = Some((heavy, ones));
     let threads = BOOSTED.lock().unwrap_or_else(|e| e.into_inner());
     for &(thread, from, upto) in threads.iter() {
-        let priority = if !heavy && from <= upto { boost_level() } else { 0 };
+        let priority = if from <= upto && (!heavy || (ones && from == 1)) { boost_level() } else { 0 };
         // SAFETY: a handle kept open.
         unsafe { SetThreadPriority(thread as _, priority) };
     }
