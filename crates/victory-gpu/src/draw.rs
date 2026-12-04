@@ -25,6 +25,77 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
+/// Diagnostics (`VICTORY_DRAW_CENSUS=1`), for the frame-rate line: the draws
+/// and mesh dispatches of a frame by what they draw into (the depth target
+/// and the colour targets, by size and format): which passes the frame's
+/// draws are.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod draw_census {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    type Key = (usize, usize, usize);
+    static SEEN: Mutex<Option<HashMap<Key, u64>>> = Mutex::new(None);
+    thread_local! {
+        static MINE: std::cell::RefCell<(HashMap<Key, u64>, u32)> = std::cell::RefCell::new((HashMap::new(), 0));
+    }
+
+    fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_DRAW_CENSUS").is_some())
+    }
+
+    pub(super) fn note(depth: usize, targets: &[usize]) {
+        if !on() {
+            return;
+        }
+        MINE.with_borrow_mut(|(map, n)| {
+            *map.entry((depth, targets.first().copied().unwrap_or(0), targets.len())).or_default() += 1;
+            *n += 1;
+            if *n >= 256 {
+                *n = 0;
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                let seen = seen.get_or_insert_with(HashMap::new);
+                for (key, count) in map.drain() {
+                    *seen.entry(key).or_default() += count;
+                }
+            }
+        });
+    }
+
+    fn says(resource: usize) -> String {
+        if resource == 0 {
+            return "none".into();
+        }
+        match crate::resource::host_made(resource as crate::object::This) {
+            Some(t) => {
+                // SAFETY: a live resource.
+                let d = unsafe { t.GetDesc() };
+                format!("{}x{}x{} f{}", d.Width, d.Height, d.DepthOrArraySize, d.Format.0)
+            }
+            None => "gone".into(),
+        }
+    }
+
+    pub(crate) fn line(frames: f64) -> Option<String> {
+        if !on() {
+            return None;
+        }
+        let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        let mut by: HashMap<String, (u64, usize)> = HashMap::new();
+        for ((depth, first, n), count) in seen {
+            let e = by.entry(format!("depth {} colour {n}x {}", says(depth), says(first))).or_default();
+            e.0 += count;
+            e.1 += 1;
+        }
+        let all: u64 = by.values().map(|e| e.0).sum();
+        let mut rows: Vec<_> = by.into_iter().collect();
+        rows.sort_by_key(|r| std::cmp::Reverse(r.1.0));
+        let text: Vec<String> = rows.iter().take(16).map(|(what, (count, targets))| format!("{:.0} into {targets} of [{what}]", *count as f64 / frames)).collect();
+        Some(format!("draws per frame by what they draw into (VICTORY_DRAW_CENSUS): {:.0} in all: {}", all as f64 / frames, text.join("; ")))
+    }
+}
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -2234,6 +2305,8 @@ impl State {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
             return false;
         }
+        #[cfg(feature = "diagnostics")]
+        draw_census::note(self.depth, &self.targets);
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
