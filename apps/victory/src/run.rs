@@ -731,12 +731,15 @@ fn nv_defaults() {
         ("VICTORY_SHOW_AFTER", "1"),
         ("VICTORY_AMBIENT", "0.8"),
         ("VICTORY_THIN", "1"),
-        // (2 parts prepared together, not 8: what is prepared reaches the
-        // card sooner, which had none for 8 ms of a frame while submissions
-        // of the frame's bursts waited 7 ms behind it, timeline n11. A/B
-        // runs ab_g31 and ab_g32 at the boat: 2 against 8 -0.87 +-0.18 ms,
-        // 4 against 8 -0.05 +-0.18, 1 against 2 +0.77 +-0.17.)
-        ("VICTORY_JOIN_PARTS", "2"),
+        // (2 parts prepared together, not 8, in light frames: what is
+        // prepared reaches the card sooner, which had none for 8 ms of a
+        // frame while submissions of the frame's bursts waited 7 ms behind
+        // it, timeline n11. A/B runs ab_g31 and ab_g32 at the boat: 2
+        // against 8 -0.87 +-0.18 ms, 4 against 8 -0.05 +-0.18, 1 against 2
+        // +0.77 +-0.17. In heavy frames 8: Jason standing in his bedroom, 8
+        // against 2 -0.50 +-0.16 ms, A/B run jp1. `auto` goes by the
+        // frame's draws, `victory_gpu`'s `heavy_frames`.)
+        ("VICTORY_JOIN_PARTS", "auto"),
         ("VICTORY_UPLOAD_AHEAD", "1"),
         // Renderer ports that hold on NVIDIA (1 and 5 draw black there).
         ("VICTORY_PORT_DESCRIPTORS", "1"),

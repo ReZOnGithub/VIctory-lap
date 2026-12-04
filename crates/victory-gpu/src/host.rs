@@ -4854,6 +4854,37 @@ pub(crate) fn joins() -> (usize, usize) {
     if ahead_of_writes() { joins_asked() } else { (1, 1) }
 }
 
+/// Whether the frames of late were heavy ones: 4,500 draws a frame and more
+/// over the last sixteen (4,000 and more once they were), for
+/// `VICTORY_JOIN_PARTS=auto`.
+///
+/// How many parts are best prepared together goes by the scene. At the
+/// title's boat mission (3,500 draws a frame) 2 at most made the frame 0.87
+/// +-0.18 ms shorter than 8 (A/B runs ab_g31 and ab_g32): what is prepared
+/// reaches the card sooner. With Jason standing in his bedroom (5,400 to
+/// 5,700 draws) 8 made it 0.50 +-0.16 ms shorter than 2, and the process
+/// worked 4.0 +-1.9 ms a frame less (A/B run jp1): the thread that prepares
+/// is the one behind there, and prepares less often.
+fn heavy_frames() -> bool {
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    static AT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static HEAVY: AtomicBool = AtomicBool::new(false);
+    let frames = crate::queue::presented();
+    let last = AT[0].load(Ordering::Relaxed);
+    if frames >= last + 16 && AT[0].compare_exchange(last, frames, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        let drawn = crate::draw::drawn();
+        let before = AT[1].swap(drawn, Ordering::Relaxed);
+        let a_frame = drawn.saturating_sub(before) / (frames - last);
+        let was = HEAVY.load(Ordering::Relaxed);
+        let heavy = a_frame >= if was { 4000 } else { 4500 };
+        if heavy != was {
+            HEAVY.store(heavy, Ordering::Relaxed);
+            tracing::info!(draws = a_frame, "parts of a frame prepared together (VICTORY_JOIN_PARTS=auto): {} at most now", if heavy { 8 } else { 2 });
+        }
+    }
+    HEAVY.load(Ordering::Relaxed)
+}
+
 fn joins_asked() -> (usize, usize) {
     static MOST: OnceLock<(usize, usize)> = OnceLock::new();
     let of = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok());
@@ -4862,6 +4893,14 @@ fn joins_asked() -> (usize, usize) {
     if let Some(on) = crate::ab::pick("VICTORY_JOIN_PARTS") {
         return (if on { 8 } else { 1 }, lists);
     }
+    // `VICTORY_JOIN_PARTS=auto` (the launcher's own setting): by how many
+    // draws the frames of late had ([`heavy_frames`]).
+    static AUTO: OnceLock<bool> = OnceLock::new();
+    let parts = if *AUTO.get_or_init(|| std::env::var("VICTORY_JOIN_PARTS").is_ok_and(|v| v.trim() == "auto")) {
+        if heavy_frames() { 8 } else { 2 }
+    } else {
+        parts
+    };
     // (Twice as many of both in an A/B run's phases that name
     // `VICTORY_JOIN_MORE`, or with `VICTORY_JOIN_MORE=1`: the caps ended a
     // join some three times a frame at the title's boat mission, run ab_g22.
