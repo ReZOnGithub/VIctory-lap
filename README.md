@@ -215,6 +215,12 @@ That line is how the numbers above were measured: the settings are built in,
 and `--console series-s` is the faster 1080p profile (leave it out for Series
 X). `scripts\play.ps1 -Exe <path>` is Belobug's launcher and works too.
 
+To play rather than measure, build without `--features diagnostics`: the
+counting that feature adds costs 1 to 3 ms a frame in heavy scenes (Jason's
+house, the view held still: 38.2 to 38.7 ms against 39.1 to 40.8 at 5,500
+draws, 42.1 against 44.7 to 46.4 at 8,000; runs nd1 to nd3), and the log says
+less.
+
 `scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
 something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
 
