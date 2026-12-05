@@ -175,6 +175,12 @@ pub fn frames_begun() -> u64 {
 pub fn commit_left() -> Option<u64> {
     host::commit_left()
 }
+
+/// The physical memory the host has available now, in bytes, if it says.
+#[cfg(windows)]
+pub fn memory_available() -> Option<u64> {
+    host::available_physical_ram()
+}
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]

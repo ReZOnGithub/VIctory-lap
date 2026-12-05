@@ -336,6 +336,8 @@ mod decoded {
     const LARGEST: usize = 32 << 20;
     /// What the PC must have left to commit for a result to be added.
     const FREE: u64 = 3 << 30;
+    /// And of its memory, available now.
+    const RAM: u64 = 2 << 30;
 
     static MAPS: [Mutex<Option<HashMap<Key, Entry>>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
     static BYTES: AtomicU64 = AtomicU64::new(0);
@@ -372,7 +374,16 @@ mod decoded {
 
     /// The most bytes kept: `VICTORY_DSTORAGE_CACHE_MB` if set; else 1536 MB
     /// to begin with, and 256 MB more each time that is full while the PC
-    /// has 6 GiB and more left to commit, up to 4096 MB ([`grown`]).
+    /// has 6 GiB and more left to commit and 4 GiB of its memory available,
+    /// up to 4096 MB ([`grown`]).
+    ///
+    /// (By commit alone it grew to 4,000 MB in an hour's play on a PC of 32
+    /// GB whose memory was all in use: the process came to 32.5 GB with 19
+    /// of them in memory, and frames of 100 to 240 ms waited for the page
+    /// file: the session of 2026-12-04. Giving results back whenever its
+    /// memory is short is no answer there either: that PC has under 1.5 GiB
+    /// available all the time the title runs, and the walk that needs them
+    /// most then had none, run mw1.)
     ///
     /// Full, the least lately asked for go, and where the title asks round
     /// and round for more than fits they are what it asks for next: with
@@ -391,7 +402,7 @@ mod decoded {
     static GROWN: AtomicU64 = AtomicU64::new(1536 << 20);
 
     /// The limit was reached: whether it is now higher (no limit set, under
-    /// 4096 MB, and 6 GiB and more left to commit).
+    /// 4096 MB, 6 GiB and more left to commit and 4 GiB of memory available).
     fn grown() -> bool {
         const MOST: u64 = 4096 << 20;
         const STEP: u64 = 256 << 20;
@@ -399,7 +410,7 @@ mod decoded {
         if std::env::var_os("VICTORY_DSTORAGE_CACHE_MB").is_some() || now >= MOST {
             return false;
         }
-        if victory_gpu::commit_left().is_none_or(|left| left < 2 * FREE) {
+        if victory_gpu::commit_left().is_none_or(|left| left < 2 * FREE) || victory_gpu::memory_available().is_none_or(|ram| ram < 2 * RAM) {
             return false;
         }
         let grew = GROWN.compare_exchange(now, (now + STEP).min(MOST), Relaxed, Relaxed).is_ok();
