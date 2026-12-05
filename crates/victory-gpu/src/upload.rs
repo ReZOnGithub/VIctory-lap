@@ -58,11 +58,26 @@ fn gap(taken: &[bool], n: usize) -> Option<usize> {
 /// address reaches, `MEMORY_PAGES`), write-watched as the title's own
 /// pools are (copies then take only written pages).
 pub(crate) fn reserve(len: usize) -> Option<usize> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use windows_sys::Win32::System::Memory::{
         MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE, MemExtendedParameterAddressRequirements,
         PAGE_READWRITE, VirtualAlloc2,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+    // No room found a moment ago: not asked again for a second. The search
+    // of a full range takes the kernel milliseconds with the address space
+    // held, and who asks here asks at every draw: with the range full (the
+    // exe linked without high-entropy addresses and NVIDIA's libraries'
+    // reservations in it, 10 MB free of 124 GiB) 2,800 failed askings a
+    // minute held every other mapping call of the process 4 ms and the
+    // frame at 160 ms (run dli, 2026-12-05).
+    static REFUSED_AT: AtomicU64 = AtomicU64::new(0);
+    static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let now = STARTED.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let refused = REFUSED_AT.load(Relaxed);
+    if refused != 0 && now < refused + 1000 {
+        return None;
+    }
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: (1usize << 32) as *mut _,
         HighestEndingAddress: ((1usize << 37) - 1) as *mut _,
@@ -84,6 +99,13 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
             1,
         )
     } as usize;
+    if at == 0 {
+        // SAFETY: the calling thread's last error.
+        let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        if REFUSED_AT.swap(now, Relaxed) == 0 {
+            tracing::warn!(len, error, "no room for fresh memory in [4 GiB, 2^37): asked again once a second; shaders that read title memory by address go without it meanwhile");
+        }
+    }
     (at != 0).then_some(at)
 }
 

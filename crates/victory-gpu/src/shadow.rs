@@ -7553,12 +7553,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        // (Where the driver maps the card's memory for the CPU, said for the
-        // first few: below 2^37 it lies among the title's addresses.)
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
-            tracing::info!(at = format_args!("{:#x}", data as usize), bytes = len, low = (data as usize) < 1 << 37, "a window in the card's memory mapped for the CPU: where the driver put it");
-        }
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
         shadow.mapped = true;
