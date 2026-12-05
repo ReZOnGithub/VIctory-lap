@@ -658,12 +658,23 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 /// are translated onto ([`thin::is_back`]), none until its next part
 /// begins, when its reset takes an idle one.
 ///
-/// Each host list is a command allocator and a list of the driver's: 0.7 MB
-/// of the process's memory when made on this card's driver (500 of them:
-/// 349 MB, `examples/allocators.rs`), more once it has recorded, and none of
-/// it given back when they are released. The lists of ours nobody used held
-/// some 310 of the 1,630 alive with the view held still at Jason's house
-/// (run hl1), beside the 300 idle ones kept for exactly that use.
+/// Each host list is a command allocator and a list of the driver's: 0.3 to
+/// 0.7 MB of the process's memory on this card's driver, in its 1 GiB
+/// private reservations (500 of them: 143 to 349 MB; 0.55 MB each after
+/// 40,000 commands; `examples/allocators.rs`), and none of it given back
+/// when they are released. The lists of ours nobody used held some 310 of
+/// the 1,630 alive with the view held still at Jason's house (run hl1),
+/// beside the 300 idle ones kept for exactly that use: 340 fewer are alive
+/// without them (hl2), 100 to 190 MB by those figures, and the helper
+/// threads reset lists 7.3 ms a frame where it was 13.8.
+///
+/// (The commit that brought this said 780 MB and 2.5 MB a list: that was
+/// the difference of two runs' private memory, which moves by as much with
+/// the number of 1 GiB arenas our own allocator holds, 4 or 5. Counted
+/// apart, the driver's reservations hold 2.2 to 3.0 GB whatever the lists:
+/// 2,809 MB with 1,686 alive and 2,718 MB with 1,504, runs sp1 and lp1. A
+/// trial that had host lists share command allocators, 149 where there
+/// were 1,292, left them at 2,966 MB, run sa3, and was not kept.)
 #[cfg(windows)]
 fn host_after(this: This) -> Option<Option<crate::host::HostList>> {
     if thin::is_back(this) {

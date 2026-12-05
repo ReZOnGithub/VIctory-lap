@@ -23,6 +23,93 @@ fn main() -> windows::core::Result<()> {
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.unwrap();
+        // First, which of the two holds the memory: allocators alone, then
+        // lists alone on one allocator (closed one after the other).
+        {
+            let before = private();
+            let alone: Vec<ID3D12CommandAllocator> = (0..N).map(|_| device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)).collect::<windows::core::Result<_>>()?;
+            let after = private();
+            println!("{N} allocators alone: {:.2} MB each", (after.0 - before.0) / N as f64);
+            let one = &alone[0];
+            let mut lists = Vec::new();
+            for _ in 0..N {
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, one, None)?;
+                list.Close()?;
+                lists.push(list);
+            }
+            let with_lists = private();
+            println!("{N} lists on one allocator, each closed before the next is made: {:.2} MB each", (with_lists.0 - after.0) / N as f64);
+            let viewport = D3D12_VIEWPORT { Width: 16.0, Height: 16.0, MaxDepth: 1.0, ..Default::default() };
+            one.Reset()?;
+            for list in &lists {
+                list.Reset(one, None)?;
+                for _ in 0..2000 {
+                    list.RSSetViewports(&[viewport]);
+                    list.OMSetStencilRef(1);
+                }
+                list.Close()?;
+            }
+            let recorded = private();
+            println!("those {N} lists recorded one after the other on that one allocator (4,000 small commands each): {:.2} MB each more", (recorded.0 - with_lists.0) / N as f64);
+        }
+        // Who keeps the memory of big recordings: 200 lists on ONE allocator,
+        // each recording 40,000 commands with data in them, one after the
+        // other; then the allocator reset; then each list recording little.
+        {
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let mut lists = Vec::new();
+            for _ in 0..200 {
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                list.Close()?;
+                lists.push(list);
+            }
+            let before = private();
+            let rects = [windows::Win32::Foundation::RECT { left: 0, top: 0, right: 16, bottom: 16 }; 8];
+            let views = [D3D12_VERTEX_BUFFER_VIEW { BufferLocation: 0x1000, SizeInBytes: 64, StrideInBytes: 16 }; 8];
+            let big = |list: &ID3D12GraphicsCommandList, n: u32| {
+                for i in 0..n {
+                    list.RSSetScissorRects(&rects);
+                    list.IASetVertexBuffers(0, Some(&views));
+                    list.OMSetBlendFactor(Some(&[i as f32, 0.0, 0.0, 1.0]));
+                    list.DrawInstanced(3, 1, 0, 0);
+                }
+            };
+            for list in &lists {
+                list.Reset(&allocator, None)?;
+                big(list, 10_000);
+                list.Close()?;
+            }
+            let recorded = private();
+            println!("200 lists on one allocator, 40,000 commands each, one after the other: {:.2} MB each ({:.0} MB)", (recorded.0 - before.0) / 200.0, recorded.0 - before.0);
+            allocator.Reset()?;
+            for list in &lists {
+                list.Reset(&allocator, None)?;
+                big(list, 10);
+                list.Close()?;
+            }
+            let small = private();
+            println!("the allocator reset and each list recording 40 commands: {:.2} MB each kept ({:.0} MB)", (small.0 - before.0) / 200.0, small.0 - before.0);
+            // The other way: each list its own allocator, the same big recording.
+            let mut own = Vec::new();
+            let before = private();
+            for _ in 0..200 {
+                let a: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None)?;
+                big(&list, 10_000);
+                list.Close()?;
+                own.push((a, list));
+            }
+            let recorded = private();
+            println!("200 lists with an allocator each, 40,000 commands each: {:.2} MB each ({:.0} MB)", (recorded.0 - before.0) / 200.0, recorded.0 - before.0);
+            for (a, list) in &own {
+                a.Reset()?;
+                list.Reset(a, None)?;
+                big(list, 10);
+                list.Close()?;
+            }
+            let small = private();
+            println!("each of those reset and recording 40 commands: {:.2} MB each kept ({:.0} MB)", (small.0 - before.0) / 200.0, small.0 - before.0);
+        }
         let start = private();
         let mut all = Vec::new();
         for _ in 0..N {
