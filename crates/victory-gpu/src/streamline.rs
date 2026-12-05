@@ -278,11 +278,9 @@ struct Calls {
     optimal: Vec<([u32; 2], u32, Option<[u32; 2]>)>,
     /// The mode, sizes and preset the last options named.
     last: Option<(u32, [u32; 2], [u32; 2])>,
-    /// Frame generation: on, the frames for each rendered one last asked of it (0 off), and
-    /// the frame whose simulation began.
+    /// Frame generation: on, and the frames for each rendered one last asked of it (0 off).
     framegen_on: bool,
     framegen_times: u32,
-    simulating: Option<u32>,
 }
 
 static CALLS: Mutex<Calls> = Mutex::new(Calls {
@@ -290,7 +288,6 @@ static CALLS: Mutex<Calls> = Mutex::new(Calls {
     last: None,
     framegen_on: false,
     framegen_times: 0,
-    simulating: None,
 });
 
 fn calls() -> std::sync::MutexGuard<'static, Calls> {
@@ -1596,7 +1593,6 @@ pub(crate) struct Planes<'a> {
 /// What [`present_begins`] began, for [`present_ends`].
 pub(crate) struct Presenting {
     token: *mut abi::FrameToken,
-    frame: u32,
 }
 
 /// Before our swap chain's Present of title frame `frame`: with frame
@@ -1620,7 +1616,25 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     let (sl, functions) = (SL.get()?, FUNCTIONS.get()?);
     let (set_options, marker) = (functions.dlssg_set_options?, functions.pcl_set_marker?);
     let began = std::time::Instant::now();
-    let frame = frame as u32;
+    let _ = frame;
+    let fresh = {
+        let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
+        latest
+            .as_ref()
+            .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
+            .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
+    };
+    // The frame's number for Streamline is its upscaling's (`record` asks
+    // DLSS under it), not the present's count: Streamline keeps a frame's
+    // tags in a ring of 32 places by that number
+    // (`ResourceTaggingForFrame`, sl.common), and with two counts the
+    // upscalings recorded ahead took the places of the presents' tags
+    // whenever the two counts met in the ring: frame generation was on and
+    // showed no frame of its own, "Failed to find global tag
+    // 'kBufferTypeDepth'" in Streamline's log (run fg3: 24 presents, 24
+    // frames shown). A present without an upscaling takes a number of the
+    // same count.
+    let frame = fresh.as_ref().map_or_else(|| NEXT_ID.fetch_add(1, Relaxed) + 1, |f| f.0) as u32;
     let token = frame_token(sl, frame)?;
     let mark = |m: u32| {
         let began = std::time::Instant::now();
@@ -1629,20 +1643,11 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         spent(T_MARKERS, began);
     };
     let mut calls = calls();
-    if calls.simulating != Some(frame) {
-        mark(abi::SIMULATION_START);
-    }
-    calls.simulating = None;
+    // (The frame's number is known only now: all its markers here.)
+    mark(abi::SIMULATION_START);
     mark(abi::SIMULATION_END);
     mark(abi::RENDER_SUBMIT_START);
     mark(abi::RENDER_SUBMIT_END);
-    let fresh = {
-        let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
-        latest
-            .as_ref()
-            .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
-            .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
-    };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = if let Some((id, depth, motion, camera)) = fresh {
         PRESENTED_ID.store(id, Relaxed);
@@ -1795,7 +1800,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     drop(calls);
     mark(abi::PRESENT_START);
     spent(T_BEFORE, began);
-    Some(Presenting { token, frame })
+    Some(Presenting { token })
 }
 
 // Since the last frame-rate line, microseconds: on the presenting thread
@@ -1896,18 +1901,13 @@ pub(crate) fn shown_per_frame() -> u32 {
 /// After our swap chain's Present: the frame's last marker, the next
 /// frame's first, and what frame generation reports.
 pub(crate) fn present_ends(presenting: Option<Presenting>) {
-    let Some(Presenting { token, frame }) = presenting else { return };
-    let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
+    let Some(Presenting { token }) = presenting else { return };
+    let Some(functions) = FUNCTIONS.get() else { return };
     let (Some(marker), Some(get_state)) = (functions.pcl_set_marker, functions.dlssg_get_state) else { return };
     let began = std::time::Instant::now();
     // SAFETY: a marker for this frame's token.
     unsafe { marker(abi::PRESENT_END, token) };
-    let mut calls = calls();
-    if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
-        // SAFETY: as above, for the next frame.
-        unsafe { marker(abi::SIMULATION_START, next) };
-        calls.simulating = Some(frame.wrapping_add(1));
-    }
+    let calls = calls();
     spent(T_MARKERS, began);
     if calls.framegen_on {
         let mut state = abi::DlssgState::default();
