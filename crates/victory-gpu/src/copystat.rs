@@ -864,6 +864,38 @@ fn log_memory_map() {
         groups.len(),
         biggest.join("; ")
     );
+    // The private allocations of 64 MiB and more that are not write-combined,
+    // one by one: where, how much of each is committed, and whether it is
+    // the allocator's own memory (mimalloc's arenas) or somebody else's.
+    unsafe extern "C" {
+        fn mi_is_in_heap_region(p: *const std::ffi::c_void) -> bool;
+    }
+    let mut large: Vec<(usize, usize, u64)> = by_allocation
+        .iter()
+        .filter(|&(base, &(k, _))| k == 6 && whole.get(base).copied().unwrap_or(0) >= 64 << 20)
+        .map(|(&base, &(_, bytes))| (base, whole.get(&base).copied().unwrap_or(0), bytes))
+        .collect();
+    large.sort_unstable_by_key(|l| std::cmp::Reverse(l.2));
+    let (mut ours, mut others) = ((0u64, 0u64), (0u64, 0u64));
+    let mut text = Vec::new();
+    for &(base, size, bytes) in &large {
+        // SAFETY: a question about an address; nothing is read there.
+        let mi = mi() && unsafe { mi_is_in_heap_region((base + (size / 2 & !0xfff)) as *const _) };
+        let sum = if mi { &mut ours } else { &mut others };
+        sum.0 += 1;
+        sum.1 += bytes;
+        if text.len() < 24 {
+            text.push(format!("{base:#x}+{} MB {} MB{}", size >> 20, bytes >> 20, if mi { " (allocator)" } else { "" }));
+        }
+    }
+    tracing::info!(
+        "memory map, private allocations of 64 MiB and more: {} of the allocator's holding {} MB committed, {} of others' holding {} MB; the biggest: {}",
+        ours.0,
+        ours.1 >> 20,
+        others.0,
+        others.1 >> 20,
+        text.join("; ")
+    );
 }
 
 /// Logs where the memory is: the process and the PC, then what this crate
