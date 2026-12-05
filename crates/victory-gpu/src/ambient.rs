@@ -99,7 +99,9 @@ fn set() -> Set {
 
 /// Whether the stand-in is on: set, and the title's rays find nothing.
 pub(crate) fn on() -> bool {
-    set() != Set::Off && !crate::pipeline::builder_runs()
+    // (Nor with the host's own structures, `crate::rt`: the title's rays
+    // are traced.)
+    set() != Set::Off && !crate::pipeline::builder_runs() && !crate::rt::on()
 }
 
 /// The most the air scatters, as a multiple of the light around

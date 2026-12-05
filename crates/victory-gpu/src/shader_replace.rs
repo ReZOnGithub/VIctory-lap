@@ -187,14 +187,13 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
     if only.as_ref().is_some_and(|l| !named(l)) || not.as_ref().is_some_and(named) {
         return None;
     }
-    // One that traces structures only once the host builds them.
-    (file.views.is_empty() && !file.heap || structures_ready()).then_some(file)
-}
-
-/// Whether the host has ray-tracing structures for the replacements that
-/// trace them (`.views`): not yet.
-fn structures_ready() -> bool {
-    false
+    // One that traces structures only where the host builds them
+    // (`crate::rt`). Not yet: one that picks structures from the view heap
+    // (the title's slots do not show the host's), or reads the hit
+    // triangle's positions (no pool of them is kept).
+    let traces = !file.views.is_empty() || file.heap;
+    let unserved = file.heap || file.views.iter().any(|v| v.positions);
+    (!traces || crate::rt::on() && !unserved).then_some(file)
 }
 
 /// Whether program `hash` of `stage` has a usable replacement.

@@ -100,6 +100,8 @@ mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
 #[cfg(windows)]
+pub mod rt;
+#[cfg(windows)]
 pub mod shader_replace;
 #[cfg(windows)]
 mod memory;

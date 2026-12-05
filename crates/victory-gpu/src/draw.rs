@@ -2634,6 +2634,23 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && t.larp && (crate::shader_replace::RTAS..crate::shader_replace::RTAS + 4).contains(&slot) {
+                        // Larp's contract: the host top level of the
+                        // structure view the program's ray queries trace,
+                        // the view its user-data dword of that number names
+                        // (a null structure without one: every ray misses).
+                        let kind = RootType::Other(crate::shader_replace::USER_RTAS_OURS + u32::from(slot - crate::shader_replace::RTAS));
+                        let address = t
+                            .host
+                            .user_data
+                            .iter()
+                            .find(|u| u.root == kind)
+                            .map_or(0, |u| self.view_address(compute, u.slot, u.dword));
+                        let gpu = crate::rt::structure(list, address);
+                        crate::rt::bound(gpu != 0);
+                        self.put_view(l, compute, crate::rootcache::Kind::Srv, param, gpu);
+                        continue;
+                    }
                     if srv && t.larp && (slot == crate::shader_replace::TABLES || slot == crate::shader_replace::SHIFTS) {
                         // Larp's contract: the lists its tables are read
                         // through (each of our slots names itself) and the

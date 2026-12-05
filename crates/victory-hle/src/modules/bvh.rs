@@ -145,6 +145,9 @@ extern "system" fn build(this: *mut c_void, list: *mut c_void, structures: u32, 
         // SAFETY: the library's own function, with the title's arguments.
         let f: extern "system" fn(*mut c_void, *mut c_void, u32, *const c_void) = unsafe { std::mem::transmute(real) };
         f(this, list, structures, descs);
+    } else if !descs.is_null() {
+        // The host's own structures (`victory_gpu::rt`, where it is on).
+        victory_gpu::rt::built(list as usize, structures, descs.cast());
     }
 }
 
@@ -157,6 +160,8 @@ extern "system" fn copy(this: *mut c_void, list: *mut c_void, to: u64, from: u64
         // SAFETY: as in `build`.
         let f: extern "system" fn(*mut c_void, *mut c_void, u64, u64, i32) = unsafe { std::mem::transmute(real) };
         f(this, list, to, from, mode);
+    } else {
+        victory_gpu::rt::copied(to, from);
     }
 }
 
@@ -169,6 +174,9 @@ extern "system" fn rehydrate(this: *mut c_void, list: *mut c_void, structures: u
         // SAFETY: as in `build`.
         let f: extern "system" fn(*mut c_void, *mut c_void, u32, *const c_void, *const u64) -> i32 = unsafe { std::mem::transmute(real) };
         return f(this, list, structures, descs, sizes);
+    }
+    if !descs.is_null() {
+        victory_gpu::rt::rehydrated(list as usize, structures, descs.cast());
     }
     0
 }
