@@ -22,6 +22,11 @@ victory-shader = { path = "crates/victory-shader" }
 victory-formats = { path = "crates/victory-formats" }
 victory-pipeline = { path = "crates/victory-pipeline" }
 victory-game = { path = "crates/victory-game" }
+# larp's translator (gamingwithhomie/larp, GPL-3.0-or-later), taken as it is: the programs that
+# have a replacement shader are translated by it, for the binding interface the replacements were
+# written against (`victory-gpu` `shader_replace`).
+larp-shader = { path = "crates/larp-shader" }
+larp-tracy = { path = "crates/larp-tracy" }
 
 # External crates
 anyhow = "1.0.104"

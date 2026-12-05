@@ -144,6 +144,10 @@ pub(crate) struct Translated {
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
+    /// Its code is a replacement shader's and its interface that of larp's
+    /// translation (`crate::shader_replace`): the host binds it by larp's
+    /// contract (`crate::draw`).
+    pub(crate) larp: bool,
 }
 
 #[cfg(windows)]
@@ -155,7 +159,7 @@ impl Shader {
             .get_or_init(|| {
                 let done = {
                     let _translation = crate::timeline::span("pipeline: translate a shader");
-                    translate(&self.container)
+                    translate(&self.container, &self.hash, self.stage)
                 };
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
@@ -205,7 +209,7 @@ impl Shader {
 }
 
 #[cfg(windows)]
-fn translate(container: &[u8]) -> Result<Translated, String> {
+fn translate(container: &[u8], hash: &str, stage: &str) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -214,7 +218,39 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    // A program with a replacement shader: its code, and the interface of
+    // larp's translation it was written against.
+    let replaced = crate::shader_replace::replaced(hash, stage, container);
+    let larp = replaced.is_some();
+    // (For comparing the two interfaces while the contract is brought up.)
+    if let Some(r) = &replaced
+        && std::env::var_os("VICTORY_SHADER_REPLACE_COMPARE").is_some()
+    {
+        let says = |h: &victory_shader::emit::HostShader| {
+            let user: Vec<String> = h.user_data.iter().map(|u| format!("{}:{}/{:?}/{}", u.index, u.slot, u.root, u.dword)).collect();
+            format!(
+                "{} dwords [{}]; root CBVs {:?}; SRVs {:?}; UAVs {:?}; samplers {}; indexed views {:?}",
+                h.user_data_dwords(),
+                user.join(" "),
+                h.root_cbvs,
+                h.root_srvs,
+                h.root_uavs,
+                h.static_samplers.len(),
+                h.root_indexed_views
+            )
+        };
+        let ours = crate::shader_cache::host_shader(container).map(|h| says(&h)).unwrap_or_else(|e| format!("does not translate: {e}"));
+        let used: Vec<String> = programs
+            .iter()
+            .flat_map(|p| p.used.iter())
+            .map(|u| format!("{}/{:?}/{:?}+{}", u.slot, u.root, u.kind, u.table_offset_dwords))
+            .collect();
+        tracing::info!(hash, stage, larp = %says(r), ours = %ours, used = %used.join(" "), "shader replaced: the two interfaces");
+    }
+    let host = match replaced {
+        Some(host) => host,
+        None => crate::shader_cache::host_shader(container)?,
+    };
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -233,7 +269,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     // program: `victory_shader::emit::table_cbvs_apart`.)
     let spilled = program.as_ref().is_some_and(victory_shader::spill::is_spilled);
     let used = program.map(|p| p.used).unwrap_or_default();
-    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, &host.user_data, spilled);
+    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, &host.user_data, spilled, larp);
     Ok(Translated {
         host,
         threads,
@@ -242,6 +278,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         stores,
         stores_by_address,
         picks: Default::default(),
+        larp,
     })
 }
 

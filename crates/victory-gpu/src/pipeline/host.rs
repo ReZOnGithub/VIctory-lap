@@ -528,11 +528,16 @@ impl HostPipeline {
                     // Ours, not the title's, stay root descriptors: the
                     // table of strides, the directory of title memory by
                     // address and its fault notes.
+                    // (And for a program under larp's contract,
+                    // `crate::shader_replace`: the table lists, the shifts
+                    // and the structures, registers no root parameter of
+                    // the title's has.)
                     let ours = if uav {
                         slot == victory_shader::emit::SLOT_FAULTS
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_MEMORY
+                            || kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot >= crate::shader_replace::RTAS && slot <= crate::shader_replace::SHIFTS
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
                         // A one-view table: the view's size bounds the

@@ -17,6 +17,8 @@ victory-core.workspace = true
 victory-formats.workspace = true
 victory-pipeline.workspace = true
 victory-shader = { workspace = true, features = ["host"] }
+# The programs with a replacement shader are translated by larp's translator (`shader_replace`).
+larp-shader.workspace = true
 
 [build-dependencies]
 blake3.workspace = true

@@ -107,6 +107,11 @@ pub(crate) struct TablePlan {
     /// parameter, dword in the table, and the user-data dword that takes
     /// the slot ([`State::table_cbvs`]).
     cbvs: Vec<(u8, u32, u32)>,
+    /// A program under larp's contract (`crate::shader_replace`): a
+    /// table's constant buffer is no constant buffer view for it but its
+    /// bytes, read through a raw view at the slot ([`constant_slot`]). Its
+    /// tables that hold one are made afresh, and for it alone.
+    raw_constants: bool,
 }
 
 struct TableGroup {
@@ -134,11 +139,13 @@ impl TablePlan {
         indexed: &[RootIndexedView],
         user_data: &[victory_shader::emit::UserData],
         spilled: bool,
+        larp: bool,
     ) -> Self {
         use victory_shader::emit::{USER_TABLE_CBV, USER_TABLE_KEPT, table_cbvs_apart};
         // Translations are keyed by the switch (`shader_cache`): with it on,
-        // every one was made with it on.
-        let apart = table_cbvs_apart() && !spilled;
+        // every one was made with it on. (Larp's translator has no such
+        // form: its programs read a table's constants through the table.)
+        let apart = table_cbvs_apart() && !spilled && !larp;
         let kept = |slot: u8| {
             user_data
                 .iter()
@@ -189,7 +196,7 @@ impl TablePlan {
             group.by_descriptor.sort_unstable();
             group.by_descriptor.dedup_by_key(|item| item.0);
         }
-        Self { groups, direct, cbvs }
+        Self { groups, direct, cbvs, raw_constants: larp }
     }
 }
 
@@ -260,6 +267,10 @@ thread_local! {
     /// While a stage's tables are walked (`State::tables`): whether that
     /// stage's shader can store to buffers (`Translated::stores`).
     static STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// While a stage's tables are made (`State::tables`): whether a
+    /// table's constant buffer is made a raw view of its bytes
+    /// ([`TablePlan::raw_constants`], [`constant_slot`]).
+    static RAW_CONSTANTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// While `State::early_textures` runs the texture pass: the
     /// milliseconds and the bytes that run may take, in place of the
     /// pass's own per frame.
@@ -2561,6 +2572,16 @@ impl State {
                             victory_shader::emit::USER_TABLE_CBV => {
                                 apart.iter().find(|a| a.0 == u.index).map_or(0, |a| a.1)
                             }
+                            // Larp's contract: the first thread group of
+                            // this part of a dispatch (none runs in parts
+                            // here), and the dwords that name a structure
+                            // view, which nothing reads.
+                            k if t.larp
+                                && (k == crate::shader_replace::USER_GROUP_BASE_OURS
+                                    || (crate::shader_replace::USER_RTAS_OURS..crate::shader_replace::USER_RTAS_OURS + 4).contains(&k)) =>
+                            {
+                                0
+                            }
                             _ => self.host_word(compute, kind, u.slot, u.dword, memory.as_ref()),
                         };
                         continue;
@@ -2610,6 +2631,23 @@ impl State {
                             // (The directory lives as long as the process
                             // and the list holds it.)
                             self.put_view(l, compute, crate::rootcache::Kind::Srv, param, m.directory);
+                        }
+                        continue;
+                    }
+                    if srv && t.larp && (slot == crate::shader_replace::TABLES || slot == crate::shader_replace::SHIFTS) {
+                        // Larp's contract: the lists its tables are read
+                        // through (each of our slots names itself) and the
+                        // bytes a raw view begins early by (ours begin where
+                        // the console's do).
+                        match larp_tables() {
+                            Some([lists, shifts]) => {
+                                let gpu = if slot == crate::shader_replace::TABLES { lists } else { shifts };
+                                self.put_view(l, compute, crate::rootcache::Kind::Srv, param, gpu);
+                            }
+                            None => {
+                                once!("a replacement shader without its table lists: the draw is dropped");
+                                return false;
+                            }
                         }
                         continue;
                     }
@@ -4494,6 +4532,14 @@ impl State {
         compute: bool,
         whole: bool,
     ) -> Few<(u8, u32), 16> {
+        // (Until the tables are made: what a constant buffer's slot is.)
+        struct Raw(bool);
+        impl Drop for Raw {
+            fn drop(&mut self) {
+                RAW_CONSTANTS.set(self.0);
+            }
+        }
+        let _raw = Raw(RAW_CONSTANTS.replace(plan.raw_constants));
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
@@ -4747,6 +4793,11 @@ impl State {
             let key = match skip {
                 Some(CbvSkip::On | CbvSkip::Poison) if !self.fresh_tables.contains_key(&key) => {
                     (key.0, key.1, key.2 ^ (std::ptr::from_ref(plan) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 1)
+                }
+                // (Larp's contract: its constants are raw views, no other
+                // program's table.)
+                _ if plan.raw_constants => {
+                    (key.0, key.1, key.2 ^ (std::ptr::from_ref(plan) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 2)
                 }
                 _ => key,
             };
@@ -6178,6 +6229,23 @@ fn constant_slot(
             None => crate::port_cbv::copied(true),
         }
     }
+    // Larp's contract (`crate::shader_replace`): the program reads the
+    // constants as raw bytes through the slot, from byte 0 of a raw view.
+    if RAW_CONSTANTS.get() {
+        // (All of them: a raw view has no limit of 64 KiB, and the program
+        // reads what the console's view shows.)
+        let view = u64::from(size).next_multiple_of(256);
+        let Some((buffer, gpu, to)) = list.scratch_held(view) else {
+            host.null_raw_at(index);
+            return;
+        };
+        let slot = (std::ptr::from_ref(heap) as usize, index);
+        list.defer_constants(to, address as *const u8, size as usize, slot);
+        // SAFETY: a live buffer.
+        let base = unsafe { buffer.GetGPUVirtualAddress() };
+        host.raw_at(index, &buffer, gpu - base, view);
+        return;
+    }
     let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
         host.make_null(index);
         return;
@@ -6185,6 +6253,42 @@ fn constant_slot(
     let slot = (std::ptr::from_ref(heap) as usize, index);
     list.defer_constants(to, address as *const u8, size as usize, slot);
     host.constant_at(index, &buffer, gpu, size);
+}
+
+/// The two buffers larp's contract adds for a program with a replacement
+/// shader (`crate::shader_replace`), made once: their host addresses.
+///
+/// - The table lists (`t252`): the program reads the descriptor at byte `b`
+///   of a table as the view at the heap slot in dword `(ud + b) / 32` of
+///   this buffer, `ud` the table's user-data dword. Ours gives a table's
+///   dword as its first host slot times 32, and the slots of one table lie
+///   on end, so each dword of the buffer names its own slot.
+/// - The shifts (`t253`): the bytes the raw view at a heap slot begins
+///   before the console's view. Ours begin where the console's do (a view
+///   not on 16 bytes has a copy of its own that does): all zeros.
+fn larp_tables() -> Option<[u64; 2]> {
+    static MADE: std::sync::OnceLock<Option<[u64; 2]>> = std::sync::OnceLock::new();
+    *MADE.get_or_init(|| {
+        let host = crate::host::host()?;
+        let slots = u64::from(crate::descriptor::host::view_slots());
+        let (lists, to) = host.upload_buffer(slots * 4)?;
+        // SAFETY: the buffer's mapping, `slots` dwords of it.
+        let dwords = unsafe { std::slice::from_raw_parts_mut(to.cast::<u32>(), slots as usize) };
+        for (i, d) in dwords.iter_mut().enumerate() {
+            *d = i as u32;
+        }
+        // (The program clamps the slot it asks the shift of to 2^21 - 1.)
+        let (shifts, to) = host.upload_buffer(4 << 21)?;
+        // SAFETY: the buffer's mapping, all of it.
+        unsafe { std::ptr::write_bytes(to, 0, 4 << 21) };
+        crate::host::name(&lists, || "larp contract: table lists (each slot names itself)".into());
+        crate::host::name(&shifts, || "larp contract: raw views' shifts (none)".into());
+        // SAFETY: live buffers, kept for the process's life below.
+        let at = unsafe { [lists.GetGPUVirtualAddress(), shifts.GetGPUVirtualAddress()] };
+        std::mem::forget(lists);
+        std::mem::forget(shifts);
+        Some(at)
+    })
 }
 
 /// What a table made afresh does with the slots of its constant buffers when

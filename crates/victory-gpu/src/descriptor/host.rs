@@ -1760,7 +1760,31 @@ pub(crate) fn probe_view_limit() {
             "host view heaps hold {views} views; view indices are clamped to the null slot at the end from the first shader on"
         );
         victory_shader::emit::set_view_heap_limit(views - 1);
+        // Larp's translator too (`crate::shader_replace`): the same null
+        // slot; ours keeps no null slot at the end of the title's slots, so
+        // an index its programs compute is clamped to the heap's.
+        larp_shader::emit::set_view_heap_limit(views - 1);
+        larp_shader::emit::set_view_title_limit(views - 1);
+        VIEW_SLOTS.store(if twins { 0 } else { views }, std::sync::atomic::Ordering::Relaxed);
     });
+}
+
+/// The views a host view heap holds, once picked ([`probe_view_limit`]); 0
+/// with raw twins, whose slots lie past the null slot.
+static VIEW_SLOTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The views a host view heap holds (0: with raw twins, or not picked yet).
+pub(crate) fn view_slots() -> u32 {
+    probe_view_limit();
+    VIEW_SLOTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the host's view heaps are as larp's replacement shaders take
+/// them (`crate::shader_replace`): [`PORTABLE_VIEWS`] views with the null
+/// slot at 999,999, a number their code holds, and every view at its own
+/// slot (no raw twins).
+pub(crate) fn larp_heap() -> bool {
+    view_slots() == PORTABLE_VIEWS
 }
 
 /// Slots past the title's in a view heap, for tables a draw needs made
