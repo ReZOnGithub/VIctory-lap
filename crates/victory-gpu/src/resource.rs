@@ -1996,8 +1996,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 
 /// The bytes of the card's memory the texture queue leaves free for
 /// render targets and other host copies the host itself writes that are
-/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (3,072; 0: none, as
-/// before) less what such copies hold now.
+/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (3,072, or 1,536 with
+/// the Series S profile; 0: none) less what such copies hold now, and 128 MB
+/// at most once the world has been drawn for a while ([`world_in`]).
 ///
 /// Measured (runs 193, 197, 198): 652 MB of them before the world, 2,255
 /// to 2,352 MB right after its first frame, 2,800 to 3,100 MB two minutes
@@ -2019,11 +2020,71 @@ pub(crate) fn targets_room_kept() -> u64 {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
+            .map_or(
+                // By the console the title is told it runs on: with the
+                // Series S profile the targets come to 1,213 to 1,252 MB
+                // (runs hw2, tr2), not the 2,800 to 3,100 MB measured above.
+                // Kept at 3,072 MB there, 1,800 MB too much stood empty as
+                // the world came up and the queue was refused 55 times in
+                // its first ten seconds (run tr2).
+                match crate::console::current() {
+                    crate::console::Console::SeriesS => 1536 << 20,
+                    crate::console::Console::SeriesX => 3072 << 20,
+                },
+                |mb| mb.min(8192) << 20,
+            )
     });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
-    most.saturating_sub(targets)
+    let kept = most.saturating_sub(targets);
+    // Once the world has been drawn for a while its targets are made, and
+    // what is still kept is room nothing will take: with the Series S
+    // profile they come to 1,230 to 1,252 MB (runs up1, hw2), so 1,820 MB
+    // of a 10,600 MB budget counted as in use for good. The texture queue
+    // then stood at 99 % of the budget by its own count with 2 GB of the
+    // card free, and let go whatever was idle for three seconds: in each
+    // walk of 450 s 101,000 to 118,000 textures (9 to 10.4 GB) went and
+    // 34,000 to 45,000 (3.2 to 4.0 GB) were made and uploaded again (runs
+    // mw3, st2, hw1, hw2). `VICTORY_CARD_ROOM_FOR_TARGETS_KEPT=1`: kept
+    // throughout, as before.
+    const SETTLED: u64 = 128 << 20;
+    static THROUGHOUT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if world_in() && !*THROUGHOUT.get_or_init(|| std::env::var_os("VICTORY_CARD_ROOM_FOR_TARGETS_KEPT").is_some_and(|v| v == "1")) {
+        return kept.min(SETTLED);
+    }
+    kept
+}
+
+/// Whether the world has been drawn for 120 frames on end (frames of 2,000
+/// draws and more, judged sixteen presents at a time), for
+/// [`targets_room_kept`]: menus, loading screens and a world's first frames
+/// are not it. Asked by whoever asks for the card's room, many times a
+/// frame and in frames that draw nothing.
+#[cfg(windows)]
+fn world_in() -> bool {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    // The present last judged at, what had been drawn by then, and the
+    // frames of the world on end.
+    static AT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static IN: AtomicBool = AtomicBool::new(false);
+    let frames = crate::queue::presented();
+    let last = AT[0].load(Relaxed);
+    if frames >= last + 16 && AT[0].compare_exchange(last, frames, Relaxed, Relaxed).is_ok() {
+        let drawn = crate::draw::drawn();
+        let before = AT[1].swap(drawn, Relaxed);
+        let world = drawn.saturating_sub(before) / (frames - last) >= 2000;
+        let streak = if world { AT[2].load(Relaxed) + (frames - last) } else { 0 };
+        AT[2].store(streak, Relaxed);
+        let now = streak >= 120;
+        if IN.swap(now, Relaxed) != now {
+            tracing::info!(
+                "the world {}: room on the card for render targets not made yet is {}",
+                if now { "has been drawn for a while" } else { "is not drawn any more" },
+                if now { "given up but for 128 MB" } else { "kept again" }
+            );
+        }
+    }
+    IN.load(Relaxed)
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question

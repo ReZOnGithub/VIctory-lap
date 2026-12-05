@@ -13191,7 +13191,7 @@ impl Meter {
                         "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; per frame: \
                          {:.1} MB sent up in {:.0} ranges, {:.0} pieces compared on the card, {:.0} of them fetched \
                          ({:.1} MB) with {:.1} more waits for the card ({:.1} ms); hash buffers (VICTORY_HASH_POOL) \
-                         {:.1} taken from the pool, {:.1} made",
+                         {:.1} taken from the pool, {:.1} made; of the copies' bytes {} MB are windows in card memory the CPU maps",
                         card[7],
                         card[8] >> 20,
                         card[9] >> 20,
@@ -13204,6 +13204,7 @@ impl Meter {
                         per_frame(6) / 1e3,
                         HASH_POOL_STATS[0].swap(0, Ordering::Relaxed) as f64 / frames,
                         HASH_POOL_STATS[1].swap(0, Ordering::Relaxed) as f64 / frames,
+                        crate::shadow::window_mapped_bytes() >> 20,
                     );
                 }
                 tracing::info!(
