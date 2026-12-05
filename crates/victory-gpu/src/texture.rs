@@ -624,6 +624,7 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
 
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
+    live_remove(resource);
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
@@ -1990,7 +1991,41 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         waiting: std::sync::atomic::AtomicU64::new(0),
     });
     map.insert(resource as usize, s.clone());
+    live_add(resource as usize, memory as usize);
     Some(s)
+}
+
+/// The title's textures in use (a staging made, not yet released), by where
+/// their memory starts: `(start, resource)`, and each resource's start.
+/// (From SandBar-developer/VIctory-SandBar, `crates/victory-gpu/src/texture.rs`,
+/// GPL-3.0-or-later, as this.)
+#[allow(clippy::type_complexity)]
+static LIVE: Mutex<(std::collections::BTreeSet<(usize, usize)>, Option<HashMap<usize, usize>>)> =
+    Mutex::new((std::collections::BTreeSet::new(), None));
+
+fn live_add(resource: usize, start: usize) {
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let (set, starts) = &mut *live;
+    if let Some(old) = starts.get_or_insert_with(HashMap::new).insert(resource, start) {
+        set.remove(&(old, resource));
+    }
+    set.insert((start, resource));
+}
+
+fn live_remove(resource: usize) {
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let (set, starts) = &mut *live;
+    if let Some(start) = starts.as_mut().and_then(|m| m.remove(&resource)) {
+        set.remove(&(start, resource));
+    }
+}
+
+/// Where the first texture in use whose memory starts above `address` and
+/// below `limit` starts: the end of a mesh's vertex stream at `address`, which
+/// the title streams in beside its textures (`crate::shadow::find_stream`).
+pub(crate) fn next_texture_after(address: usize, limit: usize) -> Option<usize> {
+    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    live.0.range((address.saturating_add(1), 0)..).next().map(|&(start, _)| start).filter(|&start| start < limit)
 }
 
 #[cfg(test)]

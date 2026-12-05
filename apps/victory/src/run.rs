@@ -741,6 +741,20 @@ fn nv_defaults() {
         // frame's draws, `victory_gpu`'s `heavy_frames`.)
         ("VICTORY_JOIN_PARTS", "auto"),
         ("VICTORY_UPLOAD_AHEAD", "1"),
+        // The copies of title memory outside buffers on a 256 KiB grid, the
+        // tail of a cell from the ask on, and a mesh's vertex stream up to
+        // the next texture in use, not to the end of its 4 MiB cell (the
+        // last is SandBar-developer/VIctory-SandBar's, as their being the
+        // settings to play with is). Walking about Jason's house, 3,400 to
+        // 10,900 draws a frame, with them against without (runs mw3, mw2):
+        // the median frame 42.5 ms against 49.8, the worst 7 seconds 153
+        // ms against 281, 43.6 MB copied a frame against 51.4, 2.4 GB of
+        // such copies against 3.4, and textures refused room twice
+        // against 191 times. Standing still nothing changes (40.6 ms, run
+        // fw1); the picture as before (captures of fw1).
+        ("VICTORY_WINDOW_KB", "256"),
+        ("VICTORY_WINDOW_TAILS", "1"),
+        ("VICTORY_STREAM_BOUND", "1"),
         // Renderer ports that hold on NVIDIA (1 and 5 draw black there).
         ("VICTORY_PORT_DESCRIPTORS", "1"),
         ("VICTORY_PORT_GUARD", "1"),
