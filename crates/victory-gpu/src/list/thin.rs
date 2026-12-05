@@ -592,6 +592,21 @@ fn give_back(streams: Vec<Vec<u64>>) {
     }
 }
 
+/// Lists of ours nobody uses now.
+pub(crate) fn backs_kept() -> usize {
+    held(&BACKS).len()
+}
+
+/// Every list of ours made by [`back_list`].
+static BACK_SET: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+
+/// Whether `this` is a list of ours calls are translated onto, not one the
+/// title holds: between its submission and its next part it needs no host
+/// list ([`super::detach`] leaves it none, its reset takes an idle one).
+pub(crate) fn is_back(this: This) -> bool {
+    held(&BACK_SET).as_ref().is_some_and(|set| set.contains(&(this as usize)))
+}
+
 /// A list of ours, closed.
 fn back_list(kind: u32) -> This {
     if let Some(back) = held(&BACKS).pop() {
@@ -601,6 +616,7 @@ fn back_list(kind: u32) -> This {
     }
     let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
     super::close(list);
+    held(&BACK_SET).get_or_insert_with(Default::default).insert(list as usize);
     list
 }
 

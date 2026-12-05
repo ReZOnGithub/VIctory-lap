@@ -1839,11 +1839,13 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
             )
         })
     };
+    let began = std::time::Instant::now();
     let mut view = if own { map_view() } else { MEMORY_MAPPED_VIEW_ADDRESS { Value: std::ptr::null_mut() } };
     if view.Value as usize != base {
         split(base, len);
         view = map_view();
     }
+    slow_call("mapping a view", began, base, len, (base, len));
     if view.Value as usize != base {
         tracing::warn!(
             address = format_args!("{base:#x}"),
@@ -1923,6 +1925,29 @@ fn commit_limit_message(
 
 /// Returns `[base, base + len)` to placeholders; views reaching past it
 /// are mapped again outside it.
+/// A system call on title memory that took 20 ms or more, said (the first
+/// forty, then every sixteenth): which, how long, the view and what the
+/// title asked for. The title's own thread stands in it, and with it the
+/// frame (walking run hw1: fourteen of 100 to 190 ms in 330 s).
+fn slow_call(what: &'static str, began: std::time::Instant, at: usize, size: usize, asked: (usize, usize)) {
+    let took = began.elapsed();
+    if took.as_millis() < 20 {
+        return;
+    }
+    static SLOW: AtomicU64 = AtomicU64::new(0);
+    let n = SLOW.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 40 || n % 16 == 0 {
+        tracing::warn!(
+            n,
+            ms = took.as_millis() as u64,
+            view = format_args!("{at:#x}+{} KiB", size >> 10),
+            asked = format_args!("{:#x}+{} KiB", asked.0, asked.1 >> 10),
+            available_mb = victory_gpu::memory_available().map_or(0, |b| b >> 20),
+            "title memory: a slow system call, {what}"
+        );
+    }
+}
+
 fn unmap(physical: &mut Physical, base: usize, len: usize) {
     // No bytes: no view to return. The search below would still find the
     // view holding `base` and cut it in two there, and its range of views
@@ -1953,6 +1978,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             victory_gpu::title_memory_splitting(at, size);
         }
         victory_gpu::title_memory_unmapping(at, size);
+        let began = std::time::Instant::now();
         // SAFETY: a view we mapped; it becomes a placeholder again.
         let gone = counted(Call::Unmap, || unsafe {
             UnmapViewOfFile2(
@@ -1963,6 +1989,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 MEM_PRESERVE_PLACEHOLDER,
             )
         });
+        slow_call("unmapping a view", began, at, size, (base, len));
         if gone != 0 && at >= base && at + size <= end {
             physical.holes.insert(at, size);
         }

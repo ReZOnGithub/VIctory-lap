@@ -1071,6 +1071,18 @@ fn log_memory() {
     let window = crate::shadow::window_use();
     let views = crate::descriptor::views_kept();
     let own: Vec<u64> = (0..8).map(owned).collect();
+    {
+        let (idle, closed) = crate::list::kept();
+        let backs = crate::list::thin::backs_kept();
+        tracing::info!(
+            alive = alive[0],
+            idle,
+            closed,
+            with_unused_lists_of_ours = backs,
+            elsewhere = alive[0].saturating_sub((idle + closed + backs) as u64),
+            "memory, host lists by where they are (each a command allocator and a list: 0.7 MB and more of the process's memory on this card's driver, never given back)"
+        );
+    }
     tracing::info!(
         "memory, what holds it: {} host lists alive; their scratch memory: {} chunks {:.0} MB, of          them {} chunks {:.0} MB spare ({} taken from the spare ones so far); their other upload          buffers: {} alive {:.0} MB; windows outside buffers (grid {} KiB): {:.0} MB of their          pages ever copied, {} shown by descriptor slots {:.0} MB, {} held by lists or the pass          over the heap {:.0} MB, {} asked for without a length {:.0} MB; buffer views of the heap          whose slot showed another copy than the one brought up to date: {}; distinct views          kept: {} ({} free) {:.0} MB; our own allocations: {:.0} MB in {} blocks (under 4 KiB          {:.0} MB in {}, to 64 KiB {:.0} MB in {}, to 1 MiB {:.0} MB in {}, larger {:.0} MB in {})",
         alive[0],

@@ -345,6 +345,13 @@ fn swap_reset(this: This) -> bool {
 #[cfg(windows)]
 static CLOSED: std::sync::Mutex<Vec<Idle>> = std::sync::Mutex::new(Vec::new());
 
+/// Host lists kept for later: idle and open, closed and ready (for the
+/// memory line).
+#[cfg(windows)]
+pub(crate) fn kept() -> (usize, usize) {
+    (IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len(), CLOSED.lock().unwrap_or_else(|e| e.into_inner()).len())
+}
+
 /// [`CLOSED`] holds this many at most; the rest go to [`IDLE`], open.
 #[cfg(windows)]
 const CLOSED_MOST: usize = 384;
@@ -591,13 +598,13 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = closed_list() else {
+        let Some(fresh) = host_after(this) else {
             continue;
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = std::mem::replace(&mut list.host, fresh) else {
             continue;
         };
         let earlier = std::mem::take(&mut list.earlier);
@@ -645,6 +652,26 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     parts
 }
 
+/// What a submitted list is left with in place of the host list taken from
+/// it: for a list the title holds, a closed host list for its next reset
+/// (`None` outside: there is none to give); for a list of ours that calls
+/// are translated onto ([`thin::is_back`]), none until its next part
+/// begins, when its reset takes an idle one.
+///
+/// Each host list is a command allocator and a list of the driver's: 0.7 MB
+/// of the process's memory when made on this card's driver (500 of them:
+/// 349 MB, `examples/allocators.rs`), more once it has recorded, and none of
+/// it given back when they are released. The lists of ours nobody used held
+/// some 310 of the 1,630 alive with the view held still at Jason's house
+/// (run hl1), beside the 300 idle ones kept for exactly that use.
+#[cfg(windows)]
+fn host_after(this: This) -> Option<Option<crate::host::HostList>> {
+    if thin::is_back(this) {
+        return Some(None);
+    }
+    closed_list().map(Some)
+}
+
 /// Takes the host sides of submitted lists (each once, however often the
 /// submission names it) and leaves each list a new, closed host list for
 /// its next reset: what was taken, and which of them run in what order.
@@ -660,14 +687,14 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = closed_list() else {
+        let Some(fresh) = host_after(this) else {
             continue;
         };
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+            let Some(host) = std::mem::replace(&mut (*list).host, fresh) else {
                 continue;
             };
             let uploads =
@@ -873,7 +900,15 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         // reset already (an idle one) takes its place, and it is reset on a
         // thread of ours (`swap_reset`). The driver's list reset was the
         // largest part of the title's recording threads' time.
-        let swapped = swap_reset(this);
+        // (A list of ours left without one at its submission: an idle one,
+        // reset already, or a new one.)
+        let lacked = host_list(this).is_none();
+        if lacked {
+            // SAFETY: one of our lists, in its reset: nothing records into
+            // it or submits it meanwhile.
+            unsafe { (*this.cast_mut().cast::<List>()).host = fresh_list() };
+        }
+        let swapped = lacked || swap_reset(this);
         with_state(this, |host, state| {
             if !swapped {
                 host.reset();
