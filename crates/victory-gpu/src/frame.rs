@@ -180,7 +180,10 @@ pub(crate) extern "system" fn wait(
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
         tick -= 1;
-        wait = Duration::ZERO;
+        // (Frames slower than the clock: evened by a clock of their own.)
+        wait = if origin { Duration::ZERO } else { steady::wait(limit) };
+    } else if !origin {
+        steady::kept();
     }
     let _called = crate::timeline::span("the title's frame wait");
     let hr = if wait > limit {
@@ -221,6 +224,114 @@ pub(crate) extern "system" fn wait(
         "frame wait"
     );
     hr
+}
+
+/// Frames slower than the title's clock, evened: a clock that follows what
+/// the scene keeps up with. The title's wait for the flip, which comes before
+/// each of its presents, ends on this clock's next slot; a frame that comes
+/// after its slot goes at once and the slots move on from there. The slot's
+/// length follows the frames: longer when one comes late, slowly shorter
+/// while they come early, so that about one frame in fourteen is late and
+/// the rest wait a few milliseconds for their slot.
+///
+/// Why: with nothing between them, frames of one scene come 36 to 47 ms
+/// apart, a long one and then a short one, the view held still (run sp1:
+/// half the frames more than 4.5 ms from the one before, a tenth more than
+/// 12.7 ms): the noise of our own line of work, which the wait takes up.
+///
+/// Measured at Jason's house on against off, 7 s phases in turn of one run
+/// each. Walking through the house (st2, 51 phases, 3,050 to 11,140 draws):
+/// the mean frame 48.16 against 48.08 ms; half the frames within 1.7 ms of
+/// the one before against 5.3, nine in ten within 9.6 against 17.8; frames
+/// more than 8 ms over the nine around them 4.3 % against 10.1 %, more than
+/// 15 ms over 1.7 % against 4.0 %. The view held still (st1, 48 phases, an
+/// earlier form with a shorter wait): 49.48 against 49.70 ms; 2.1 against
+/// 4.8 ms and 8.6 against 12.8; 3.4 % against 6.6 %. About one frame in five
+/// is late for its slot; the others wait 15 ms for theirs on average, time
+/// the title's thread stood ahead of the line of work anyway (the mean
+/// frame is what it was).
+///
+/// `VICTORY_STEADY=0`: every such wait ends at once, as before.
+mod steady {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    struct Steady {
+        /// The slot the last frame went on (or when it went, if it was late).
+        slot: Instant,
+        /// The slot's length, milliseconds.
+        length: f64,
+        /// Since the last line: frames, late ones, milliseconds waited.
+        said: (Instant, u32, u32, f64),
+    }
+
+    static STEADY: Mutex<Option<Steady>> = Mutex::new(None);
+
+    /// On unless `VICTORY_STEADY=0` (diagnostics: as its phase says in an
+    /// A/B run that names `VICTORY_STEADY`).
+    fn on() -> bool {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if let Some(on) = crate::ab::pick("VICTORY_STEADY") {
+            return on;
+        }
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_STEADY").is_none_or(|v| v != "0"))
+    }
+
+    /// The frames keep up with the title's own clock: nothing of ours.
+    pub(super) fn kept() {
+        if let Ok(mut steady) = STEADY.try_lock() {
+            *steady = None;
+        }
+    }
+
+    /// How long this frame waits for its slot (no longer than `limit`).
+    pub(super) fn wait(limit: Duration) -> Duration {
+        if !on() {
+            kept();
+            return Duration::ZERO;
+        }
+        let now = Instant::now();
+        let mut steady = STEADY.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(s) = steady.as_mut() else {
+            *steady = Some(Steady { slot: now, length: 0.0, said: (now, 0, 0, 0.0) });
+            return Duration::ZERO;
+        };
+        let since = (now - s.slot).as_secs_f64() * 1e3;
+        // (After a pause, a load: from this frame on.)
+        if s.length == 0.0 || since > 250.0 {
+            s.length = if s.length == 0.0 { since.clamp(17.0, 100.0) } else { s.length };
+            s.slot = now;
+            return Duration::ZERO;
+        }
+        let early = s.length - since;
+        s.said.1 += 1;
+        let wait = if early > 0.0 {
+            // Early: its slot; the slots shorten, the more the longer it waits.
+            s.slot += Duration::from_secs_f64(s.length / 1e3);
+            s.length -= ((early - 9.0) * 0.03).clamp(0.01, 0.5);
+            s.said.3 += early;
+            Duration::from_secs_f64(early / 1e3)
+        } else {
+            // Late: at once, the slots from here; they lengthen.
+            s.slot = now;
+            s.length += (0.3 - early * 0.05).min(1.5);
+            s.said.2 += 1;
+            Duration::ZERO
+        };
+        s.length = s.length.clamp(17.0, 120.0);
+        if now - s.said.0 >= Duration::from_secs(5) {
+            tracing::info!(
+                frames = s.said.1,
+                late = s.said.2,
+                waited_ms_a_frame = format_args!("{:.1}", s.said.3 / f64::from(s.said.1.max(1))),
+                slot_ms = format_args!("{:.1}", s.length),
+                "steady frames: the title's flip waits end on slots of the scene's own length"
+            );
+            s.said = (now, 0, 0, 0.0);
+        }
+        wait.min(limit)
+    }
 }
 
 /// How even the frames are (`VICTORY_TIMER_LOG=1`): the times between frame
