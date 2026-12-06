@@ -468,6 +468,21 @@ fn dump_one(
                 d.Width, d.Height, d.Format.0
             );
             save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
+            // `VICTORY_DUMP_RAW`: the texels as they are too, for comparing values between
+            // runs (the pictures are scaled by each one's largest value):
+            // `<name>.raw` = width, height, row pitch, format (four dwords),
+            // then the rows. Light formats only.
+            if matches!(f.Format.0, 10 | 26 | 42 | 67)
+                && std::env::var_os("VICTORY_DUMP_RAW").is_some()
+                && let Some(folder) = folder()
+            {
+                let mut raw = Vec::with_capacity(16 + rows.len());
+                for v in [f.Width, f.Height, f.RowPitch, f.Format.0 as u32] {
+                    raw.extend(v.to_le_bytes());
+                }
+                raw.extend_from_slice(rows);
+                let _ = std::fs::write(folder.join(format!("{name}.raw")), raw);
+            }
         } else {
             tracing::info!(format = f.Format.0, ?resource, "target not dumped: format");
         }

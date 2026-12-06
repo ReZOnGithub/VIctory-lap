@@ -1009,24 +1009,35 @@ pub fn replaced(hash: &str, stage: &str, container: &[u8]) -> Option<victory_sha
 /// those left to ours for what they need of the host.
 static LARP_COMPUTE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Diagnostics: whether program `hash` of `stage`, which has no
-/// replacement, is translated by larp's translator all the same:
-/// `VICTORY_LARP_COMPUTE_ONLY=<hash,..>` names compute programs (by the
-/// start of their hashes) while the host builds the title's structures
-/// (`crate::rt`). For finding programs our translation of which differs
-/// from larp's in effect (its fixes by program,
-/// `larp_shader::emit::by_hash`). Not a way to run: with every compute
-/// program so translated the picture is black here (run lc1), and no
-/// subset tried has changed the picture's fault (runs lc2, lc3).
+/// Whether program `hash` of `stage`, which has no replacement, is
+/// translated by larp's translator all the same: every compute program
+/// while the host builds the title's structures (`crate::rt`).
+///
+/// The programs between the tracing ones (ray bins, hit shading, the
+/// probes' and the cache's integration, the resolves, the filters) are then
+/// larp's translations as the tracing ones are. Under our own translation of
+/// them the traced light was wrong whatever the tracing programs were given:
+/// the room at Jason's house got a twenty-fourth of the bounced light larp's
+/// own run gives it and single texels a hundred times too much (the median
+/// and the maximum of the diffuse light pass's output: 0.008 and 576 against
+/// 0.199 and 53; with every compute program larp's 0.074 and 68, run al2,
+/// and the picture is larp's).
+///
+/// `VICTORY_LARP_COMPUTE=0`: none. For finding which programs matter:
+/// `VICTORY_LARP_COMPUTE_ONLY=<hash,..>` those alone (by the start of
+/// their hashes), `VICTORY_LARP_COMPUTE_NOT=<hash,..>` all but those.
 fn larp_translates(hash: &str, stage: &str) -> bool {
-    static ONLY: OnceLock<Option<Vec<String>>> = OnceLock::new();
-    let only = ONLY.get_or_init(|| {
-        std::env::var("VICTORY_LARP_COMPUTE_ONLY").ok().map(|v| v.split(',').map(|h| h.trim().to_owned()).collect())
+    static PICK: OnceLock<(bool, [Option<Vec<String>>; 2])> = OnceLock::new();
+    let (on, [only, not]) = PICK.get_or_init(|| {
+        (
+            std::env::var_os("VICTORY_LARP_COMPUTE").is_none_or(|v| v != "0"),
+            ["VICTORY_LARP_COMPUTE_ONLY", "VICTORY_LARP_COMPUTE_NOT"]
+                .map(|name| std::env::var(name).ok().map(|v| v.split(',').map(|h| h.trim().to_owned()).collect())),
+        )
     });
-    let Some(only) = only else { return false };
-    stage == "compute"
-        && !LEFT_OUT.contains(&hash)
-        && crate::descriptor::host::larp_heap()
-        && crate::rt::on()
-        && only.iter().any(|h| !h.is_empty() && hash.starts_with(h.as_str()))
+    if !*on || stage != "compute" || LEFT_OUT.contains(&hash) || !crate::descriptor::host::larp_heap() || !crate::rt::on() {
+        return false;
+    }
+    let named = |list: &Vec<String>| list.iter().any(|h| !h.is_empty() && hash.starts_with(h.as_str()));
+    !(only.as_ref().is_some_and(|l| !named(l)) || not.as_ref().is_some_and(named))
 }

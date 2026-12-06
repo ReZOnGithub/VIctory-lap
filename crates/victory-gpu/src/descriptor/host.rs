@@ -1926,7 +1926,11 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
             std::env::var("VICTORY_DYNAMIC_SLOTS_CAPPED")
                 .ok()
                 .and_then(|v| v.trim().parse::<u32>().ok())
-                .map_or(DYNAMIC, |n| n.clamp(1 << 14, DYNAMIC))
+                // (With host ray tracing every compute program is larp's
+                // translation, each table of which that holds constants is
+                // made afresh: 250,000 slots a frame at the house against
+                // 83,000, and draws were dropped for want of them, run al1.)
+                .map_or(if crate::rt::asked() { DYNAMIC << 1 } else { DYNAMIC }, |n| n.clamp(1 << 14, DYNAMIC << 1))
         });
     }
     null.saturating_sub(count).min(most).max(DYNAMIC)
@@ -2111,6 +2115,14 @@ impl HostHeap {
             tracing::warn!(error = %e, "host descriptor heap not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
+        // Where larp's end of the title's slots falls among the dynamic
+        // slots it is taken for good and shows nothing ([`LARP_TITLE_END`]).
+        if !sampler && crate::rt::asked() && (h.count..h.count + h.dynamic).contains(&LARP_TITLE_END) {
+            let at = (LARP_TITLE_END - h.count) as usize;
+            h.next.lock().unwrap_or_else(|e| e.into_inner()).1.fill(at, at + 1, true);
+            h.free.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            // (Null with every other slot, below.)
+        }
         Some(h)
     }
 

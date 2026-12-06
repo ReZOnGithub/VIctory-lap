@@ -52,7 +52,7 @@ mod view;
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var_os("VICTORY_RT_NATIVE").is_some_and(|v| v == "1") {
+        if !asked() {
             return false;
         }
         if !crate::descriptor::host::larp_heap() {
@@ -63,6 +63,14 @@ pub fn on() -> bool {
         tracing::info!("host ray tracing: {}", if ready { "on: the title's structures are built by the card" } else { "off" });
         ready
     })
+}
+
+/// Whether host ray tracing is asked for (`VICTORY_RT_NATIVE=1`), whatever
+/// the device then allows ([`on`]): for what is laid out before the host is
+/// there to ask (a view heap's dynamic slots).
+pub(crate) fn asked() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var_os("VICTORY_RT_NATIVE").is_some_and(|v| v == "1"))
 }
 
 /// A compute pass of ours.
