@@ -74,6 +74,8 @@ struct Ready {
     decode: Pass,
     positions: Pass,
     fill: Pass,
+    triangles: Pass,
+    copy: Pass,
 }
 
 // SAFETY: D3D12 objects, free-threaded.
@@ -117,6 +119,8 @@ fn ready() -> Option<&'static Ready> {
                 decode: pass(DECODE, "packed indices decoded")?,
                 positions: pass(POSITIONS, "quantised positions decoded")?,
                 fill: pass(FILL, "the instance array that names no copy")?,
+                triangles: pass(TRIANGLES, "triangles' positions copied")?,
+                copy: pass(COPY, "an instance array written")?,
                 device,
             })
         })
@@ -142,11 +146,21 @@ struct Structure {
     /// built. They live as long as it stands as that: the map may let go of
     /// one (rebuilt elsewhere, or idle: [`sweep`]) while a top level built
     /// before still names it, and tracing that top level reads it.
-    holds: Option<Arc<Vec<ID3D12Resource>>>,
+    holds: Option<Arc<Vec<Held>>>,
+    /// A bottom level's: the copy of its triangles' positions in the pool
+    /// ([`Pool`]); none where the pool had no room.
+    range: Option<Arc<Range>>,
+    /// A top level's: its instance array's place among the pool's
+    /// ([`ARRAYS`]); none past them.
+    array: Option<u32>,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and plain data.
 unsafe impl Send for Structure {}
+
+/// A bottom level a top level's instances name: its buffer and its copy of
+/// positions.
+type Held = (ID3D12Resource, Option<Arc<Range>>);
 
 /// The host structures, by the title's address of each.
 static MAP: Mutex<BTreeMap<u64, Structure>> = Mutex::new(BTreeMap::new());
@@ -223,7 +237,7 @@ fn settle() {
 }
 
 /// Counters since the last line ([`log`]).
-static C: [AtomicU64; 26] = [const { AtomicU64::new(0) }; 26];
+static C: [AtomicU64; 29] = [const { AtomicU64::new(0) }; 29];
 const BUILD_CALLS: usize = 0;
 const REHYDRATE_CALLS: usize = 1;
 const COPY_CALLS: usize = 2;
@@ -250,6 +264,13 @@ const COPIED: usize = 22;
 const COPY_WITHOUT: usize = 23;
 const TOP_TOO_LARGE: usize = 24;
 const SLOTS_SHOWN: usize = 25;
+const COPIES_WRITTEN: usize = 26;
+const COPY_TRIANGLES: usize = 27;
+const POOL_FULL: usize = 28;
+
+/// In an instance array: the instance's bottom level has no copy of its
+/// triangles' positions.
+const NONE: u32 = u32::MAX;
 
 /// Structure views bound for dispatches since the last line: with a host
 /// top level, and without one (a null structure).
@@ -294,7 +315,10 @@ struct Job {
     /// levels' addresses the host's ([`instances`]).
     instances: Vec<[u32; 16]>,
     /// What the instances name, kept while the list may run.
-    named: Vec<ID3D12Resource>,
+    named: Vec<Held>,
+    /// A top level's instance array: for each instance the place in the
+    /// pool of its bottom level's copy of positions, or [`NONE`].
+    offsets: Vec<u32>,
 }
 
 // SAFETY: plain data and D3D12 objects; the geometry descriptions hold
@@ -465,7 +489,8 @@ fn geometry(g: u64, job: &mut Job, copies: &mut Copies) -> Result<(), usize> {
 /// host structure's and the flags byte cut to D3D12's four; an instance
 /// whose bottom level has no host structure gets mask 0 and none (it keeps
 /// its place: instance indices do not move). The structures named, to keep.
-fn instances(at: u64, count: u32) -> Option<(Vec<[u32; 16]>, Vec<ID3D12Resource>)> {
+#[allow(clippy::type_complexity)]
+fn instances(at: u64, count: u32) -> Option<(Vec<[u32; 16]>, Vec<Held>, Vec<u32>)> {
     let mut d = vec![[0u32; 16]; count as usize];
     // SAFETY: plain data of that many bytes.
     let bytes = unsafe { std::slice::from_raw_parts_mut(d.as_mut_ptr().cast::<u8>(), d.len() * 64) };
@@ -474,9 +499,10 @@ fn instances(at: u64, count: u32) -> Option<(Vec<[u32; 16]>, Vec<ID3D12Resource>
     }
     let frame = crate::frame::current();
     let m = map();
-    let mut named: Vec<ID3D12Resource> = Vec::new();
+    let mut named: Vec<Held> = Vec::new();
+    let mut offsets = vec![NONE; d.len()];
     let mut last = 0u64;
-    for i in &mut d {
+    for (n, i) in d.iter_mut().enumerate() {
         // Of the flags byte only the four D3D12 instance flags: the title's
         // can hold 0xC0.
         i[13] &= 0x0FFF_FFFF;
@@ -493,8 +519,9 @@ fn instances(at: u64, count: u32) -> Option<(Vec<[u32; 16]>, Vec<ID3D12Resource>
                 // (Instances of one mesh come on end.)
                 if s.gpu != last {
                     last = s.gpu;
-                    named.push(s.buffer.clone());
+                    named.push((s.buffer.clone(), s.range.clone()));
                 }
+                offsets[n] = s.range.as_ref().map_or(NONE, |r| r.at as u32);
             }
             None => {
                 i[12] &= 0x00FF_FFFF;
@@ -504,7 +531,7 @@ fn instances(at: u64, count: u32) -> Option<(Vec<[u32; 16]>, Vec<ID3D12Resource>
             }
         }
     }
-    Some((d, named))
+    Some((d, named, offsets))
 }
 
 fn count_miss() {
@@ -517,7 +544,7 @@ fn count_miss() {
 fn job(dest: u64, inputs: u64, copies: &mut Copies) -> Option<Job> {
     let refuse = |why: usize| -> Option<Job> {
         count(why);
-        map().remove(&dest).map(|s| crate::host::retire(s.buffer));
+        map().remove(&dest).map(crate::host::retire);
         None
     };
     let (Some(kind), Some(flags), Some(count), Some(layout), Some(at)) =
@@ -539,16 +566,18 @@ fn job(dest: u64, inputs: u64, copies: &mut Copies) -> Option<Job> {
         transforms: Vec::new(),
         instances: Vec::new(),
         named: Vec::new(),
+        offsets: Vec::new(),
     };
     if count == 0 {
         return Some(job);
     }
     if job.top {
-        let Some((d, named)) = instances(at, count.min(1 << 20)) else {
+        let Some((d, named, offsets)) = instances(at, count.min(1 << 20)) else {
             return refuse(R_UNREADABLE);
         };
         job.instances = d;
         job.named = named;
+        job.offsets = offsets;
         return Some(job);
     }
     let mut read = Vec::new();
@@ -809,6 +838,116 @@ fn record_jobs(l: &HostList, mut jobs: Vec<Job>) -> bool {
         l.keep(&out);
         passes = true;
     }
+    // The bottom levels' copies of their triangles' positions, from what
+    // the builds read ([`Pool`]): in its own range again where the structure
+    // has one that is large enough, else in a new one; none without room.
+    let mut ranges: Vec<Option<Arc<Range>>> = vec![None; jobs.len()];
+    // The top levels' instance arrays, each at its place.
+    let mut arrays: Vec<Option<u32>> = vec![None; jobs.len()];
+    if let Some(pool) = pool() {
+        let align = |a: u64| (a & !15, (a & 15) as u32);
+        let mut bound = false;
+        for (k, job) in jobs.iter().enumerate().filter(|(_, j)| !j.top) {
+            let (len, triangles) = copy_len(&job.geometries);
+            if triangles == 0 {
+                continue;
+            }
+            let own = map().get(&job.dest).filter(|s| !s.top).and_then(|s| s.range.clone()).filter(|r| r.len >= len);
+            let Some(range) = own.or_else(|| pool.take(len)) else {
+                count(POOL_FULL);
+                continue;
+            };
+            // SAFETY: an open list; the inputs live while the list holds
+            // them (their copies, the call's decode buffer), the pool as
+            // long as the process.
+            unsafe {
+                if !bound {
+                    l.list.SetComputeRootSignature(&ready.triangles.root);
+                    l.list.SetPipelineState(&ready.triangles.pso);
+                    // (They read what shaders wrote earlier on this list.)
+                    l.list.ResourceBarrier(&[uav_barrier()]);
+                    bound = true;
+                }
+                let geometries = job.geometries.len() as u32;
+                let mut first = 0u32;
+                for (g, d) in job.geometries.iter().enumerate() {
+                    let triangles = triangles_of(d);
+                    let t = d.Anonymous.Triangles;
+                    let index_size = match t.IndexFormat {
+                        DXGI_FORMAT_R16_UINT => 2,
+                        DXGI_FORMAT_R32_UINT => 4,
+                        _ => 0,
+                    };
+                    // (A view nothing reads, where a geometry has no such
+                    // buffer: the vertices', or the pool's.)
+                    let any = if t.VertexBuffer.StartAddress != 0 { t.VertexBuffer.StartAddress } else { pool.gpu };
+                    let (vb, vbias) = align(any);
+                    let (ib, ibias) = align(if index_size != 0 && t.IndexBuffer != 0 { t.IndexBuffer } else { any });
+                    let (tf, tbias) = align(if t.Transform3x4 != 0 { t.Transform3x4 } else { any });
+                    let groups = triangles.div_ceil(64).clamp(1, 65535);
+                    let constants = [
+                        triangles,
+                        first,
+                        g as u32,
+                        geometries,
+                        t.VertexFormat.0 as u32,
+                        t.VertexBuffer.StrideInBytes as u32,
+                        t.VertexCount,
+                        vbias,
+                        index_size,
+                        ibias,
+                        u32::from(t.Transform3x4 != 0),
+                        tbias,
+                        groups * 64,
+                        0,
+                        0,
+                        0,
+                    ];
+                    l.list.SetComputeRoot32BitConstants(0, 16, constants.as_ptr().cast(), 0);
+                    l.list.SetComputeRootShaderResourceView(1, vb);
+                    l.list.SetComputeRootShaderResourceView(2, ib);
+                    l.list.SetComputeRootShaderResourceView(3, tf);
+                    l.list.SetComputeRootUnorderedAccessView(4, pool.gpu + range.at);
+                    l.list.Dispatch(groups, 1, 1);
+                    first += triangles;
+                }
+                C[COPY_TRIANGLES].fetch_add(u64::from(first), Relaxed);
+            }
+            count(COPIES_WRITTEN);
+            ranges[k] = Some(range);
+        }
+        let mut copying = false;
+        for (k, job) in jobs.iter().enumerate().filter(|(_, j)| j.top && j.count > 0) {
+            // Its place: the one it has, else the next.
+            let place = map().get(&job.dest).filter(|s| s.top).and_then(|s| s.array).or_else(|| pool.array());
+            let Some(place) = place else { continue };
+            let dwords = (job.offsets.len() as u32).min(ARRAY_DWORDS);
+            let Some((gpu, data)) = l.scratch(u64::from(dwords) * 4 + 16) else { continue };
+            let pad = (16 - gpu % 16) % 16;
+            // SAFETY: `data` maps the bytes asked for, which the list holds
+            // until its reset; an open list and live buffers.
+            unsafe {
+                std::ptr::copy_nonoverlapping(job.offsets.as_ptr().cast::<u8>(), data.add(pad as usize), dwords as usize * 4);
+                if !copying {
+                    l.list.SetComputeRootSignature(&ready.copy.root);
+                    l.list.SetPipelineState(&ready.copy.pso);
+                    l.list.ResourceBarrier(&[uav_barrier()]);
+                    copying = true;
+                }
+                let constants = [dwords, 0, 0, 0];
+                l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                l.list.SetComputeRootShaderResourceView(1, gpu + pad);
+                l.list.SetComputeRootUnorderedAccessView(2, pool.arrays_gpu + u64::from(place) * u64::from(ARRAY_DWORDS) * 4);
+                l.list.Dispatch(dwords.div_ceil(64).max(1), 1, 1);
+            }
+            arrays[k] = Some(place);
+        }
+        if bound || copying {
+            // SAFETY: an open list.
+            unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+            passes = true;
+        }
+    }
     // The builds: each one's sizes, its structure's buffer (the one there
     // where it has the room, an update's always), its scratch.
     struct Build {
@@ -833,7 +972,7 @@ fn record_jobs(l: &HostList, mut jobs: Vec<Job>) -> bool {
             // list holds until its reset.
             unsafe { std::ptr::copy_nonoverlapping(job.instances.as_ptr().cast::<u8>(), data.add(pad as usize), bytes as usize) };
             for named in &job.named {
-                l.keep(named);
+                l.keep(&named.0);
             }
             gpu + pad
         } else {
@@ -852,7 +991,7 @@ fn record_jobs(l: &HostList, mut jobs: Vec<Job>) -> bool {
         unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
         if info.ResultDataMaxSizeInBytes == 0 {
             // (Nothing to build: no host structure.)
-            map().remove(&job.dest).map(|s| crate::host::retire(s.buffer));
+            map().remove(&job.dest).map(crate::host::retire);
             continue;
         }
         let (buffer, gpu, room, used, first) = match standing {
@@ -869,7 +1008,7 @@ fn record_jobs(l: &HostList, mut jobs: Vec<Job>) -> bool {
                     (info.ResultDataMaxSizeInBytes + info.ResultDataMaxSizeInBytes / 64).next_multiple_of(64 << 10)
                 };
                 let Some(b) = buffer(room, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, "a structure") else {
-                    map().remove(&job.dest).map(|s| crate::host::retire(s.buffer));
+                    map().remove(&job.dest).map(crate::host::retire);
                     continue;
                 };
                 // SAFETY: a live buffer.
@@ -883,16 +1022,23 @@ fn record_jobs(l: &HostList, mut jobs: Vec<Job>) -> bool {
         let scratch = scratch_len;
         scratch_len += need.max(1).next_multiple_of(256);
         let holds = job.top.then(|| Arc::new(job.named.clone()));
-        let structure = Structure { buffer: buffer.clone(), gpu, room, top: job.top, updatable: flags & 1 != 0, used, first, holds };
+        let structure = Structure {
+            buffer: buffer.clone(),
+            gpu,
+            room,
+            top: job.top,
+            updatable: flags & 1 != 0,
+            used,
+            first,
+            holds,
+            range: ranges[k].clone(),
+            array: arrays[k],
+        };
+        // What stood there (its buffer, what a top level named, a bottom
+        // level's copy of positions): let go once the lists sent before
+        // this build have run.
         if let Some(old) = map().insert(job.dest, structure) {
-            // What the top level named before: let go once the lists sent
-            // before this build have run.
-            if let Some(holds) = old.holds {
-                crate::host::retire(holds);
-            }
-            if old.gpu != gpu {
-                crate::host::retire(old.buffer);
-            }
+            crate::host::retire(old);
         }
         count(if job.top {
             TOPS
@@ -944,56 +1090,279 @@ fn record_jobs(l: &HostList, mut jobs: Vec<Job>) -> bool {
 }
 
 /// What a replacement that reads the hit triangle's positions binds beside
-/// its structure views (larp's `rt.rs`: per top level an instance array, a
-/// dword an instance, the offset of its bottom level's copy of its
-/// triangles' positions in the pool or `0xFFFFFFFF` for none; the pool; the
-/// counters it adds to). No copies of positions are kept here: every
-/// instance of every top level reads "none", which the replacements take
-/// as larp's own "no room for its copy".
-struct Stub {
-    /// [`NO_COPIES`] dwords of `0xFFFFFFFF` ([`FILL`]).
+/// its structure views (larp's `rt.rs`): per top level an instance array
+/// (`u248+k`), a dword an instance, the offset of its bottom level's copy of
+/// its triangles' positions in the pool or [`NONE`]; the pool (`u254`); the
+/// counters it adds to (`u252`).
+///
+/// A copy: dword 0 the geometries G, dwords 1 to G the first triangle of
+/// each geometry, dword G + 1 the triangles; from byte 4 (G + 2) 36 bytes a
+/// triangle, its three vertices' `float3` in the order of the triangle's
+/// indices, after the geometry's transform ([`TRIANGLES`] writes it from
+/// what the build reads).
+struct Pool {
+    /// The copies.
+    buffer: ID3D12Resource,
+    gpu: u64,
+    bytes: u64,
+    /// The free ranges of `buffer`, in order (first fit).
+    free: Mutex<Vec<(u64, u64)>>,
+    /// The instance arrays: [`ARRAYS`] places of [`ARRAY_DWORDS`] dwords.
+    arrays: ID3D12Resource,
+    arrays_gpu: u64,
+    /// Places handed out.
+    places: std::sync::atomic::AtomicU32,
+    /// [`ARRAY_DWORDS`] dwords of [`NONE`] ([`FILL`]): the array of a top
+    /// level that has no place.
     none: ID3D12Resource,
-    /// The pool: nothing reads it.
-    pool: ID3D12Resource,
     /// The counters: 64 KiB the replacements add to, never read.
     counts: ID3D12Resource,
 }
 
-// SAFETY: D3D12 objects, free-threaded.
-unsafe impl Send for Stub {}
+// SAFETY: D3D12 objects, free-threaded, and plain data behind a lock.
+unsafe impl Send for Pool {}
 // SAFETY: as above.
-unsafe impl Sync for Stub {}
+unsafe impl Sync for Pool {}
 
-/// Instances the array that names no copy has dwords for.
-const NO_COPIES: u32 = 1 << 20;
+/// Instances an instance array has dwords for; a top level's instances past
+/// them have no entry (a replacement reads only at an index a hit gives:
+/// none such is committed in a house or a street).
+const ARRAY_DWORDS: u32 = 1 << 17;
+/// Top levels with an instance array of their own.
+const ARRAYS: u32 = 16;
+/// Dwords of the array that names no copy.
+const NO_COPIES: u32 = ARRAY_DWORDS;
 
-/// The frame the array was filled in (0: not yet).
+/// The frame the array that names no copy was filled in (0: not yet).
 static FILLED: AtomicU64 = AtomicU64::new(0);
 
-fn stub() -> Option<&'static Stub> {
-    static STUB: OnceLock<Option<Stub>> = OnceLock::new();
-    STUB.get_or_init(|| {
-        Some(Stub {
-            none: buffer(u64::from(NO_COPIES) * 4, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "the instance array that names no copy")?,
-            pool: buffer(64 << 10, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "the pool of positions (none kept)")?,
-            counts: buffer(64 << 10, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "the replacements' counters")?,
+/// A range of the pool, free again when nothing holds it.
+struct Range {
+    at: u64,
+    len: u64,
+}
+
+impl Drop for Range {
+    fn drop(&mut self) {
+        if let Some(pool) = pool() {
+            pool.give(self.at, self.len);
+        }
+    }
+}
+
+impl Pool {
+    /// `len` bytes of the pool (on 16), the first that fit.
+    fn take(&self, len: u64) -> Option<Arc<Range>> {
+        let len = len.next_multiple_of(16);
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        let i = free.iter().position(|r| r.1 >= len)?;
+        let at = free[i].0;
+        if free[i].1 == len {
+            free.remove(i);
+        } else {
+            free[i] = (at + len, free[i].1 - len);
+        }
+        Some(Arc::new(Range { at, len }))
+    }
+
+    fn give(&self, at: u64, len: u64) {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        let i = free.partition_point(|r| r.0 < at);
+        free.insert(i, (at, len));
+        if i + 1 < free.len() && free[i].0 + free[i].1 == free[i + 1].0 {
+            free[i].1 += free[i + 1].1;
+            free.remove(i + 1);
+        }
+        if i > 0 && free[i - 1].0 + free[i - 1].1 == free[i].0 {
+            free[i - 1].1 += free[i].1;
+            free.remove(i);
+        }
+    }
+
+    /// The bytes taken.
+    fn taken(&self) -> u64 {
+        self.bytes - self.free.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|r| r.1).sum::<u64>()
+    }
+
+    /// A place for a top level's instance array, while there are any.
+    fn array(&self) -> Option<u32> {
+        let n = self.places.fetch_add(1, Relaxed);
+        (n < ARRAYS).then_some(n)
+    }
+}
+
+fn stub() -> Option<&'static Pool> {
+    pool()
+}
+
+/// The pool: `VICTORY_RT_POSITIONS_MB` megabytes of the card's memory (256
+/// unless set, 16 to 2048).
+fn pool() -> Option<&'static Pool> {
+    static POOL: OnceLock<Option<Pool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let mb = std::env::var("VICTORY_RT_POSITIONS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(256);
+        let bytes = mb.clamp(16, 2048) << 20;
+        let unordered = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let buffer = buffer(bytes, unordered, "the pool of triangles' positions")?;
+        let arrays = buffer_of(u64::from(ARRAYS) * u64::from(ARRAY_DWORDS) * 4, unordered, "the top levels' instance arrays")?;
+        // SAFETY: live buffers.
+        let (gpu, arrays_gpu) = unsafe { (buffer.GetGPUVirtualAddress(), arrays.GetGPUVirtualAddress()) };
+        Some(Pool {
+            buffer,
+            gpu,
+            bytes,
+            free: Mutex::new(vec![(0, bytes)]),
+            arrays,
+            arrays_gpu,
+            places: std::sync::atomic::AtomicU32::new(0),
+            none: buffer_of(u64::from(NO_COPIES) * 4, unordered, "the instance array that names no copy")?,
+            counts: buffer_of(64 << 10, unordered, "the replacements' counters")?,
         })
     })
     .as_ref()
 }
 
+/// [`buffer`] under another name (a field of the same name is in scope where
+/// the pool is made).
+fn buffer_of(size: u64, state: D3D12_RESOURCE_STATES, what: &str) -> Option<ID3D12Resource> {
+    buffer(size, state, what)
+}
+
 /// For a dispatch of a replacement that reads positions: the host
-/// addresses of the instance array, the pool and the counters; `None`
-/// until the array has been filled and the lists sent before that have run.
+/// addresses of the array that names no copy, the pool and the counters;
+/// `None` until that array has been filled and the lists sent before that
+/// have run.
 pub(crate) fn positions() -> Option<[u64; 3]> {
     let filled = FILLED.load(Relaxed);
     if filled == 0 || filled + SETTLE > crate::frame::current() {
         return None;
     }
-    let stub = stub()?;
+    let pool = pool()?;
     // SAFETY: live buffers, kept for the process's life.
-    Some(unsafe { [stub.none.GetGPUVirtualAddress(), stub.pool.GetGPUVirtualAddress(), stub.counts.GetGPUVirtualAddress()] })
+    Some(unsafe { [pool.none.GetGPUVirtualAddress(), pool.gpu, pool.counts.GetGPUVirtualAddress()] })
 }
+
+/// The host address of the instance array of the top level the title's
+/// structure view at `address` names, if it has one.
+pub(crate) fn instance_array(address: u64) -> Option<u64> {
+    let place = map().get(&address).filter(|s| s.top).and_then(|s| s.array)?;
+    Some(pool()?.arrays_gpu + u64::from(place) * u64::from(ARRAY_DWORDS) * 4)
+}
+
+/// The triangles of a geometry as the host builds it (D3D12's primitive
+/// indices run below it).
+fn triangles_of(d: &D3D12_RAYTRACING_GEOMETRY_DESC) -> u32 {
+    // SAFETY: triangle descriptions (`geometry` makes only those).
+    let t = unsafe { d.Anonymous.Triangles };
+    if t.VertexCount == 0 || t.VertexBuffer.StartAddress == 0 {
+        0
+    } else if t.IndexFormat == DXGI_FORMAT_UNKNOWN {
+        t.VertexCount / 3
+    } else {
+        t.IndexCount / 3
+    }
+}
+
+/// The bytes of a copy of `geometries`, and their triangles.
+fn copy_len(geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> (u64, u64) {
+    let triangles: u64 = geometries.iter().map(|g| u64::from(triangles_of(g))).sum();
+    (4 * (geometries.len() as u64 + 2) + 36 * triangles, triangles)
+}
+
+/// A bottom level's copy of its triangles' positions, one geometry a
+/// dispatch, from the inputs its build reads (larp's pass, `rt.rs`
+/// `TRIANGLES`): vertices at `vbias` bytes into t0 (stride, count, the DXGI
+/// format the build takes), indices at `ibias` into t1 (2 or 4 bytes; 0:
+/// none, the vertices in threes), the Transform3x4 at `tbias` into t2 (when
+/// `transform`), into u0 from the range's start. A vertex is decoded as
+/// D3D12 reads it. Thread 0 writes the geometry's dword of the header; the
+/// threads step by `threads`.
+const TRIANGLES: &str = r#"
+#define RS "RootConstants(num32BitConstants=16, b0), SRV(t0), SRV(t1), SRV(t2), UAV(u0)"
+cbuffer C : register(b0) {
+    uint triangles; uint first; uint geometry; uint geometries;
+    uint format; uint stride; uint vertices; uint vbias;
+    uint index_size; uint ibias; uint transform; uint tbias;
+    uint threads; uint unused0; uint unused1; uint unused2;
+};
+ByteAddressBuffer vb : register(t0);
+ByteAddressBuffer ib : register(t1);
+ByteAddressBuffer tf : register(t2);
+RWByteAddressBuffer outb : register(u0);
+uint byte_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 3u) * 8u)) & 0xFFu; }
+uint half_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu; }
+float unorm16(uint h) { return float(h) / 65535.0; }
+float snorm16(uint h) { return max(float(asint(h << 16u) >> 16) / 32767.0, -1.0); }
+float unorm8(uint b) { return float(b) / 255.0; }
+float snorm8(uint b) { return max(float(asint(b << 24u) >> 24) / 127.0, -1.0); }
+float3 vertex(uint v) {
+    uint a = vbias + stride * min(v, vertices - 1u);
+    if (format == 6u) return asfloat(vb.Load3(a));
+    if (format == 10u) return f16tof32(uint3(half_at(a), half_at(a + 2u), half_at(a + 4u)));
+    if (format == 34u) return float3(f16tof32(uint2(half_at(a), half_at(a + 2u))), 0.0);
+    if (format == 13u) return float3(snorm16(half_at(a)), snorm16(half_at(a + 2u)), snorm16(half_at(a + 4u)));
+    if (format == 37u) return float3(snorm16(half_at(a)), snorm16(half_at(a + 2u)), 0.0);
+    if (format == 11u) return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), unorm16(half_at(a + 4u)));
+    if (format == 35u) return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), 0.0);
+    if (format == 24u) {
+        uint w = vb.Load(a);
+        return float3(float(w & 0x3FFu), float((w >> 10) & 0x3FFu), float((w >> 20) & 0x3FFu)) / 1023.0;
+    }
+    if (format == 28u) return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), unorm8(byte_at(a + 2u)));
+    if (format == 31u) return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), snorm8(byte_at(a + 2u)));
+    if (format == 49u) return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), 0.0);
+    if (format == 51u) return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), 0.0);
+    return float3(0.0, 0.0, 0.0);
+}
+uint index_of(uint k) {
+    if (index_size == 0u) return k;
+    if (index_size == 2u) {
+        uint a = ibias + 2u * k;
+        return (ib.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu;
+    }
+    return ib.Load(ibias + 4u * k);
+}
+float3 placed(float3 p) {
+    if (transform == 0u) return p;
+    float4 r0 = asfloat(tf.Load4(tbias));
+    float4 r1 = asfloat(tf.Load4(tbias + 16u));
+    float4 r2 = asfloat(tf.Load4(tbias + 32u));
+    return float3(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);
+}
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x == 0u) {
+        if (geometry == 0u) outb.Store(0u, geometries);
+        outb.Store(4u + 4u * geometry, first);
+        if (geometry + 1u == geometries) outb.Store(8u + 4u * geometry, first + triangles);
+    }
+    uint area = 4u * (geometries + 2u);
+    for (uint t = id.x; t < triangles; t += threads) {
+        float3 p0 = placed(vertex(index_of(3u * t)));
+        float3 p1 = placed(vertex(index_of(3u * t + 1u)));
+        float3 p2 = placed(vertex(index_of(3u * t + 2u)));
+        uint at = area + 36u * (first + t);
+        outb.Store3(at, asuint(p0));
+        outb.Store3(at + 12u, asuint(p1));
+        outb.Store3(at + 24u, asuint(p2));
+    }
+}
+"#;
+
+/// `count` dwords from the start of t0 to the start of u0 (an instance
+/// array, from the list's upload memory).
+const COPY: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), UAV(u0)"
+cbuffer C : register(b0) { uint count; uint unused0; uint unused1; uint unused2; };
+ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer outb : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x < count) outb.Store(4u * id.x, src.Load(4u * id.x));
+}
+"#;
 
 /// `count` dwords of `0xFFFFFFFF` from the start of u0.
 const FILL: &str = r#"
@@ -1047,7 +1416,7 @@ fn sweep(frame: u64) {
         // (A top level stays: title slots may show it.)
         let keep = s.top || s.used.load(Relaxed) + IDLE_FRAMES >= frame;
         if !keep {
-            gone.push(s.buffer.clone());
+            gone.push(s.clone());
         }
         keep
     });
@@ -1106,7 +1475,7 @@ fn log() {
          bottom level not there); {:.0} packed index buffers and {:.0} quantised vertex buffers decoded; refused: {:.0} unreadable, {:.0} \
          layout, {:.0} procedural, {:.0} vertex format, {:.0} index format, {:.0} alignment, {:.0} no host copy, {:.0} no header; {:.0} \
          calls on a list that records nowhere, {:.0} buffers not made, {:.0} structures let go as idle; there are {structures} host \
-         structures ({tops} top levels) in {} MB; structure views bound for dispatches: {:.0} with a host top level, {:.0} without; {:.0} top-level builds past their buffer's room, {:.0} title slots made to show a top level",
+         structures ({tops} top levels) in {} MB; structure views bound for dispatches: {:.0} with a host top level, {:.0} without; {:.0} top-level builds past their buffer's room, {:.0} title slots made to show a top level; copies of positions: {:.0} written ({:.0} triangles), {:.0} without room in the pool, {} of {} MB of the pool taken",
         s(BUILD_CALLS),
         s(REHYDRATE_CALLS),
         s(COPY_CALLS),
@@ -1135,6 +1504,11 @@ fn log() {
         BOUND[1].swap(0, Relaxed) as f64 / secs,
         s(TOP_TOO_LARGE),
         s(SLOTS_SHOWN),
+        s(COPIES_WRITTEN),
+        s(COPY_TRIANGLES),
+        s(POOL_FULL),
+        pool().map_or(0, |p| p.taken() >> 20),
+        pool().map_or(0, |p| p.bytes >> 20),
     );
     let _ = c[COPIED];
 }
