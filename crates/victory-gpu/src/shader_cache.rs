@@ -194,6 +194,21 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 
 /// The cache entry's converter: the build and the container in, the
 /// encoded translation out. `ran` tells a miss from a hit.
+/// A translation made another way than by our translator (larp's, with or
+/// without a replacement shader's code in its place:
+/// `crate::shader_replace`), kept in the cache under `key`, which says what
+/// made it.
+pub(crate) fn host_shader_by(
+    key: &[u8; 32],
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<HostShader, String> {
+    match CACHE.get() {
+        Some(cache) => cached_by(cache, key, "larp", container, translate, false),
+        None => translate(container),
+    }
+}
+
 struct Translate<'a, F> {
     translate: F,
     /// The build of the translator, written into the entry.

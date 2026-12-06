@@ -187,9 +187,7 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
     if only.as_ref().is_some_and(|l| !named(l)) || not.as_ref().is_some_and(named) {
         return None;
     }
-    if LEFT_OUT.contains(&hash) && !only.as_ref().is_some_and(named) {
-        return None;
-    }
+    let file = if UNOPTIMIZED.contains(&hash) && !only.as_ref().is_some_and(named) { unoptimized(file)? } else { file };
     // One that traces structures only where the host builds them
     // (`crate::rt`). (One that reads the hit triangle's positions is told
     // there are none: `crate::rt::positions`.)
@@ -197,14 +195,44 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
     (!traces || crate::rt::on()).then_some(file)
 }
 
-/// The compiler of this card's driver does not come to an end of the
-/// replacement for the tiled sun shadow cascades: its pipeline stays in the
-/// making and the process's memory grows by gigabytes a second (52 to 73 GB
-/// private against 27, runs sr0 to sr8 and rt11 to rt14; run rt14 ended out
-/// of memory and the PC went down after rt13). Our own translation of the
-/// program draws right. `VICTORY_SHADER_REPLACE_ONLY` naming it uses it all
-/// the same.
-const LEFT_OUT: [&str; 1] = ["191ecaed66eea3b1"];
+/// Replacements this card's driver takes only compiled without
+/// optimization: the one for the tiled sun shadow cascades. With its
+/// optimized container the driver's compiler never came to an end of the
+/// pipeline while the process's memory grew by gigabytes a second (runs sr0
+/// to sr8, rt11 to rt14: the PC went down after rt13). Larp knows it of
+/// these cards and compiles the file with `-Od` into `nvidia-od` beside the
+/// others (larp 56d48d4; the kit's `mksr.sh` does the same): that container
+/// is used ([`unoptimized`]), and without one the program is left to its
+/// translation. `VICTORY_SHADER_REPLACE_ONLY` naming it takes the folder's
+/// own all the same.
+const UNOPTIMIZED: [&str; 1] = ["191ecaed66eea3b1"];
+
+/// The container of `file` compiled without optimization
+/// (`nvidia-od\<file>` in the replacements' folder), with the file's views
+/// and interface; `None` without one or where it is no usable container.
+fn unoptimized(file: &'static File) -> Option<&'static File> {
+    static MADE: std::sync::Mutex<Option<HashMap<PathBuf, Option<&'static File>>>> = std::sync::Mutex::new(None);
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    *made.get_or_insert_with(HashMap::new).entry(file.path.clone()).or_insert_with(|| {
+        let path = file.path.parent()?.join("nvidia-od").join(file.path.file_name()?);
+        if !path.is_file() {
+            tracing::info!(file = %file.path.display(), "shader replacement left out: this card's driver takes it only compiled without optimization, and the folder has no nvidia-od container of it");
+            return None;
+        }
+        match load(&path) {
+            Ok((_, mut variant)) => {
+                variant.views.clone_from(&file.views);
+                variant.interface.clone_from(&file.interface);
+                variant.heap = file.heap;
+                Some(&*Box::leak(Box::new(variant)))
+            }
+            Err(why) => {
+                tracing::warn!(file = %path.display(), "shader replacement compiled without optimization refused: {why}");
+                None
+            }
+        }
+    })
+}
 
 /// Whether program `hash` of `stage` has a usable replacement.
 pub fn has(hash: &str, stage: &str) -> bool {
@@ -949,17 +977,67 @@ pub fn to_ours(l: HostShader) -> victory_shader::emit::HostShader {
 /// replacement, or where it is refused (said why): our own translation is
 /// used then.
 pub fn replaced(hash: &str, stage: &str, container: &[u8]) -> Option<victory_shader::emit::HostShader> {
-    let file = has(hash, stage);
-    if !file && !larp_translates(hash, stage) {
+    let file = file(hash, stage);
+    if file.is_none() && !larp_translates(hash, stage) {
         return None;
     }
+    // Kept on disk: larp's translator takes a minute and more over each of
+    // the title's largest compute programs (ten of 60 to 79 KB at the
+    // world's start), and the pipeline workers stood on them at every
+    // start. The key: the translator and its settings, the rules by hash
+    // that apply to the program, and the replacement's file.
+    let mut key = blake3::Hasher::new();
+    key.update(translator());
+    key.update(&larp_shader::emit::rules_for(container));
+    if let Some(f) = file {
+        key.update(blake3::hash(&f.bytes).as_bytes());
+        key.update(format!("{:?}{:?}{}", f.views, f.interface, f.heap).as_bytes());
+    }
+    let made = crate::shader_cache::host_shader_by(key.finalize().as_bytes(), container, |c| made(hash, stage, c, file.is_some()));
+    // (No code: a program left to our translator.)
+    made.ok().filter(|h| !h.dxil.is_empty())
+}
+
+/// What identifies larp's translator as this build runs it: its sources,
+/// its settings (as larp's own cache keys them, `larp-gpu`
+/// `shader_cache.rs`) and this file.
+fn translator() -> &'static [u8; 32] {
+    static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
+    BUILD.get_or_init(|| {
+        let mut hash = blake3::Hasher::new();
+        for source in larp_shader::sources().iter().copied().chain([include_str!("shader_replace.rs")]) {
+            hash.update(&(source.len() as u64).to_le_bytes());
+            hash.update(source.as_bytes());
+        }
+        crate::descriptor::host::probe_view_limit();
+        hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
+        hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
+        hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
+        hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+        for name in larp_shader::SWITCHES {
+            hash.update(name.as_bytes());
+            hash.update(b"=");
+            if let Some(value) = std::env::var_os(name) {
+                hash.update(value.as_encoded_bytes());
+            }
+            hash.update(&[0]);
+        }
+        hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+        *hash.finalize().as_bytes()
+    })
+}
+
+/// [`replaced`], made: larp's translation of `container` as ours, with the
+/// replacement's code in its place where there is a `file`. A translation
+/// without code stands for a program left to our translator.
+fn made(hash: &str, stage: &str, container: &[u8], file: bool) -> Result<victory_shader::emit::HostShader, String> {
     let mut host = match larp_shader::emit::translate(container) {
         Ok(host) => host,
         // (One without a replacement: ours translates it.)
         Err(e) if !file => {
             LARP_COMPUTE[1].fetch_add(1, Relaxed);
             tracing::info!(hash, stage, error = %e, "larp's translator does not translate the program: ours does");
-            return None;
+            return Err(e.to_string());
         }
         Err(e) => {
             let native = Container::parse(container)
@@ -974,13 +1052,15 @@ pub fn replaced(hash: &str, stage: &str, container: &[u8]) -> Option<victory_sha
                 None => {
                     tracing::warn!(hash, stage, error = %e, "shader replacement not used: larp's translator does not translate the program");
                     untranslated(hash, stage);
-                    return None;
+                    return Err(e.to_string());
                 }
             }
         }
     };
     if file {
-        apply(hash, stage, &mut host)?;
+        if apply(hash, stage, &mut host).is_none() {
+            return Err("the replacement is refused".to_owned());
+        }
     } else {
         // What the host does not give a program of larp's translation: a
         // 16-bit view shown as its unsigned twin (`half_views`), and title
@@ -990,7 +1070,9 @@ pub fn replaced(hash: &str, stage: &str, container: &[u8]) -> Option<victory_sha
         if !host.half_views.is_empty() || memory || structures {
             LARP_COMPUTE[2].fetch_add(1, Relaxed);
             tracing::info!(hash, stage, halves = host.half_views.len(), memory, structures, "a program of larp's translation the host does not serve: ours translates it");
-            return None;
+            let mut none = to_ours(host);
+            none.dxil.clear();
+            return Ok(none);
         }
         let n = LARP_COMPUTE[0].fetch_add(1, Relaxed) + 1;
         if n.is_power_of_two() || n.is_multiple_of(500) {
@@ -998,11 +1080,11 @@ pub fn replaced(hash: &str, stage: &str, container: &[u8]) -> Option<victory_sha
                 translated = n,
                 not_translated = LARP_COMPUTE[1].load(Relaxed),
                 left_to_ours = LARP_COMPUTE[2].load(Relaxed),
-                "compute programs under larp's translator (host ray tracing)"
+                "compute programs under larp's translator (host ray tracing), translated in this run"
             );
         }
     }
-    Some(to_ours(host))
+    Ok(to_ours(host))
 }
 
 /// Compute programs larp's translator took, those it did not translate and
@@ -1035,7 +1117,7 @@ fn larp_translates(hash: &str, stage: &str) -> bool {
                 .map(|name| std::env::var(name).ok().map(|v| v.split(',').map(|h| h.trim().to_owned()).collect())),
         )
     });
-    if !*on || stage != "compute" || LEFT_OUT.contains(&hash) || !crate::descriptor::host::larp_heap() || !crate::rt::on() {
+    if !*on || stage != "compute" || !crate::descriptor::host::larp_heap() || !crate::rt::on() {
         return false;
     }
     let named = |list: &Vec<String>| list.iter().any(|h| !h.is_empty() && hash.starts_with(h.as_str()));
