@@ -1460,6 +1460,24 @@ fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
     })
 }
 
+/// Where in a view heap's table of strides the strides stand alone, a dword
+/// a slot (bytes from the table's start): what a program of larp's
+/// translation reads at `t255`. It multiplies an element's index by the
+/// dword, and ours also holds the marks of an integer view
+/// (`victory_shader::emit::VIEW_INTEGER`), which made every odd index of a
+/// picked integer buffer read nothing (the hit shading's material tables).
+pub(crate) const LARP_STRIDES: u32 = victory_shader::emit::SLOT_STRIDES_BYTES;
+
+/// The end of the title's slots in larp's heap of 1,000,000 views, which its
+/// replacement shaders' code holds (`min(slot, 606782)`).
+const LARP_TITLE_END: u32 = 606_782;
+/// The heap (its serial + 1) whose slot [`LARP_TITLE_END`] was made null.
+static LARP_END_NULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The highest title slot a view was asked to be made at (diagnostics: how
+/// much of its heap the title uses, against what the dynamic slots take).
+pub(crate) static HIGHEST_SLOT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// Whether a buffer view that begins `offset` bytes into its host copy begins
 /// where no host view can: raw views begin on 16 bytes, others on a multiple
 /// of their elements (`stride` of a structured one, which is made raw where it
@@ -2023,7 +2041,9 @@ impl HostHeap {
             .then(|| {
                 // The strides, then the views' title addresses
                 // (`victory_shader::emit::VIEW_ADDRESSES`).
-                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_BYTES);
+                // (And after them the strides alone, without what else our
+                // table says of a view: [`LARP_STRIDES`].)
+                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_BYTES) + u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
                 let (buffer, data) = host.upload_buffer(bytes)?;
                 // SAFETY: the buffer's whole mapping; a live buffer.
                 let gpu = unsafe {
@@ -3167,7 +3187,10 @@ impl HostHeap {
         {
             // SAFETY: inside the mapping; shaders read it while we write (a
             // dword, either value is one the slot had).
-            unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0) | kind) };
+            unsafe {
+                (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0) | kind);
+                (*data as *mut u32).add((LARP_STRIDES / 4 + index) as usize).write_volatile(stride.unwrap_or(0));
+            }
             write_view_address(*data, index, view);
         }
         let was = if stride.is_some() {
@@ -4054,6 +4077,20 @@ impl HostHeap {
                     for_draw,
                     "title slot past the host heap"
                 );
+            }
+            return None;
+        }
+        if index > HIGHEST_SLOT.load(std::sync::atomic::Ordering::Relaxed) {
+            HIGHEST_SLOT.fetch_max(index, std::sync::atomic::Ordering::Relaxed);
+        }
+        // Larp's replacement shaders hold the end of the title's slots in
+        // larp's heap as a number in their code (606,782, a null slot there):
+        // an index they take from data is cut to it. Here the title's slots
+        // go on past it, so that slot shows nothing while those shaders run
+        // (`crate::rt`): what larp's host shows them there.
+        if index == LARP_TITLE_END && !self.sampler && crate::rt::on() {
+            if LARP_END_NULL.swap(self.serial as u64 + 1, std::sync::atomic::Ordering::Relaxed) != self.serial as u64 + 1 {
+                self.make_null(index);
             }
             return None;
         }

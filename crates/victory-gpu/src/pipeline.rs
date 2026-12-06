@@ -148,6 +148,13 @@ pub(crate) struct Translated {
     /// translation (`crate::shader_replace`): the host binds it by larp's
     /// contract (`crate::draw`).
     pub(crate) larp: bool,
+    /// Diagnostics (`VICTORY_RT_MISS=<hash,..>`): its ray queries are given
+    /// a null structure, so every ray of it misses; to find which program's
+    /// hits make a fault of the picture.
+    pub(crate) rays_miss: bool,
+    /// Diagnostics: its number among the replaced programs that trace
+    /// (`crate::rt::tracer`), for `VICTORY_RT_MISS_CYCLE`.
+    pub(crate) tracer: Option<usize>,
 }
 
 #[cfg(windows)]
@@ -270,6 +277,8 @@ fn translate(container: &[u8], hash: &str, stage: &str) -> Result<Translated, St
     let spilled = program.as_ref().is_some_and(victory_shader::spill::is_spilled);
     let used = program.map(|p| p.used).unwrap_or_default();
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views, &host.user_data, spilled, larp);
+    let tracer = (larp && host.root_srvs.iter().any(|s| (crate::shader_replace::RTAS..crate::shader_replace::RTAS + 4).contains(s)))
+        .then(|| crate::rt::tracer(hash));
     Ok(Translated {
         host,
         threads,
@@ -279,6 +288,9 @@ fn translate(container: &[u8], hash: &str, stage: &str) -> Result<Translated, St
         stores_by_address,
         picks: Default::default(),
         larp,
+        tracer,
+        rays_miss: larp
+            && std::env::var("VICTORY_RT_MISS").is_ok_and(|v| v.split(',').any(|h| !h.trim().is_empty() && hash.starts_with(h.trim()))),
     })
 }
 
@@ -338,6 +350,30 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     c.part(FourCC::DXIL)
         .and_then(|part| victory_shader::native_programs(part.data).ok())
         .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
+}
+
+/// Of the compute pipeline `this` whose program is our own translation (no
+/// replacement shader): its hash and the table views (root parameter,
+/// dword) whose title address it takes, to walk what lies there. None for
+/// any other pipeline, and for a program that takes none.
+#[cfg(windows)]
+pub(crate) fn address_taker<'a>(this: This) -> Option<(&'a str, Vec<(u8, u32)>)> {
+    if this.is_null() {
+        return None;
+    }
+    let [shader] = pipeline(this).shaders.as_slice() else { return None };
+    let t = shader.translated.get()?.as_ref()?;
+    if t.larp {
+        return None;
+    }
+    let places: Vec<(u8, u32)> = t
+        .host
+        .user_data
+        .iter()
+        .filter(|u| u.root == victory_shader::RootType::Other(victory_shader::emit::USER_VIEW_ADDRESS))
+        .map(|u| (u.slot, u.dword))
+        .collect();
+    (!places.is_empty()).then(|| (shader.hash.as_str(), places))
 }
 
 /// `VICTORY_BVH_QUARANTINE=1`: what the structure builder's stages store

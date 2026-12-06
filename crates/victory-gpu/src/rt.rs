@@ -43,6 +43,9 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+#[cfg(feature = "diagnostics")]
+mod view;
+
 /// Whether the host builds the title's structures: asked for
 /// (`VICTORY_RT_NATIVE=1`), with replacement shaders to trace them, on a
 /// device with inline ray tracing (tier 1.1).
@@ -272,6 +275,24 @@ const POOL_FULL: usize = 28;
 /// triangles' positions.
 const NONE: u32 = u32::MAX;
 
+/// Diagnostics: for each tracing program (its number, [`tracer`]) and
+/// structure view of it, the title address last bound and the dispatches
+/// with and without a host top level since the last line.
+static VIEWS_BOUND: Mutex<BTreeMap<(usize, u8), (u64, u64, u64)>> = Mutex::new(BTreeMap::new());
+
+/// Tracing program `n` bound its structure view `k`, the title's structure
+/// at `address`: `found` a host top level.
+pub(crate) fn bound_for(n: usize, k: u8, address: u64, found: bool) {
+    let mut v = VIEWS_BOUND.lock().unwrap_or_else(|e| e.into_inner());
+    let e = v.entry((n, k)).or_insert((0, 0, 0));
+    e.0 = address;
+    if found {
+        e.1 += 1;
+    } else {
+        e.2 += 1;
+    }
+}
+
 /// Structure views bound for dispatches since the last line: with a host
 /// top level, and without one (a null structure).
 static BOUND: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -283,6 +304,57 @@ pub(crate) fn bound(found: bool) {
 
 fn count(i: usize) {
     C[i].fetch_add(1, Relaxed);
+}
+
+/// Diagnostics: the replaced programs that trace, in the order of their
+/// translation.
+static TRACERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The number of the replaced program `hash`, which traces.
+pub(crate) fn tracer(hash: &str) -> usize {
+    let mut t = TRACERS.lock().unwrap_or_else(|e| e.into_inner());
+    match t.iter().position(|h| h == hash) {
+        Some(n) => n,
+        None => {
+            t.push(hash.to_owned());
+            t.len() - 1
+        }
+    }
+}
+
+/// Diagnostics (`VICTORY_RT_MISS_CYCLE=<frames>`): whether the rays of the
+/// tracing program `n` miss now. The programs take turns of that many
+/// frames, with a turn of none between two rounds; each turn is said.
+pub(crate) fn missing(n: usize) -> bool {
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    let every = *EVERY.get_or_init(|| std::env::var("VICTORY_RT_MISS_CYCLE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    if every == 0 {
+        return false;
+    }
+    let frame = crate::frame::current();
+    let t = TRACERS.lock().unwrap_or_else(|e| e.into_inner());
+    let turn = (frame / every) as usize % (t.len() + 1);
+    static SAID: AtomicU64 = AtomicU64::new(u64::MAX);
+    if SAID.swap(frame / every, Relaxed) != frame / every {
+        tracing::info!(frame, until = (frame / every + 1) * every, program = turn.checked_sub(1).and_then(|k| t.get(k)).map_or("none", |h| h.as_str()), "host ray tracing: the rays of one program miss");
+    }
+    turn == n + 1
+}
+
+/// Programs of our own translation that walk a structure, with their
+/// dispatches since the last line and the groups of the last one: they have
+/// no replacement shader, and the title's structure memory holds nothing.
+static WALKERS: Mutex<BTreeMap<String, (u64, [u32; 3])>> = Mutex::new(BTreeMap::new());
+
+/// A dispatch of `groups` of such a program.
+pub(crate) fn walker(hash: &str, groups: [u32; 3]) {
+    let mut w = WALKERS.lock().unwrap_or_else(|e| e.into_inner());
+    match w.get_mut(hash) {
+        Some(e) => *e = (e.0 + 1, groups),
+        None => {
+            w.insert(hash.to_owned(), (1, groups));
+        }
+    }
 }
 
 /// Reads a `T` of title memory.
@@ -1081,6 +1153,11 @@ fn record_jobs(l: &HostList, mut jobs: Vec<Job>) -> bool {
         l4.ResourceBarrier(&[uav_barrier()]);
     }
     l.keep(&scratch);
+    #[cfg(feature = "diagnostics")]
+    {
+        let built: Vec<(usize, u64)> = builds.iter().map(|b| (b.job, b.gpu)).collect();
+        passes |= view::record(l, &l4, &jobs, &built);
+    }
     for b in builds {
         drop(b.buffer);
     }
@@ -1511,6 +1588,29 @@ fn log() {
         pool().map_or(0, |p| p.bytes >> 20),
     );
     let _ = c[COPIED];
+    let walkers: Vec<String> = {
+        let mut w = WALKERS.lock().unwrap_or_else(|e| e.into_inner());
+        let said = w.iter().filter(|(_, e)| e.0 > 0).map(|(h, e)| format!("{h} {:.0} ({}x{}x{})", e.0 as f64 / secs, e.1[0], e.1[1], e.1[2])).collect();
+        w.values_mut().for_each(|e| e.0 = 0);
+        said
+    };
+    {
+        let names = TRACERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut v = VIEWS_BOUND.lock().unwrap_or_else(|e| e.into_inner());
+        let said: Vec<String> = v
+            .iter()
+            .map(|(&(n, k), &(address, with, without))| {
+                format!("{}/{k} {address:#x} {with}+{without}", names.get(n).map_or("?", |h| &h[..8]))
+            })
+            .collect();
+        v.values_mut().for_each(|e| (e.1, e.2) = (0, 0));
+        if !said.is_empty() {
+            tracing::info!("host ray tracing: structure views by program/view: title address, dispatches with + without a host top level: {}", said.join(", "));
+        }
+    }
+    if !walkers.is_empty() {
+        tracing::info!("host ray tracing: dispatches a second of programs that walk a structure with no replacement shader: {}", walkers.join(", "));
+    }
 }
 
 /// The console's packed index buffer (format 53) as 16-bit indices, one

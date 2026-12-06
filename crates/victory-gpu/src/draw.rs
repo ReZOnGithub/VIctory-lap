@@ -96,6 +96,10 @@ pub(crate) mod draw_census {
     }
 }
 
+/// Draws dropped because the host heap had no free slots for a table made
+/// afresh, and for a table's constant buffer, since the last line.
+static NO_SLOTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -2520,6 +2524,7 @@ impl State {
             let made = self.tables(list, &t.tables, compute, whole);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
+                NO_SLOTS[0].fetch_add(1, Ordering::Relaxed);
                 once!("a draw whose descriptor table found no free slots is dropped");
                 return false;
             }
@@ -2527,6 +2532,7 @@ impl State {
             // their own (`VICTORY_TABLE_CBV_APART=1`).
             let apart = self.table_cbvs(list, &t.tables, compute);
             if apart.iter().any(|a| a.1 == u32::MAX) {
+                NO_SLOTS[1].fetch_add(1, Ordering::Relaxed);
                 once!("a draw whose table's constant buffer found no free slot is dropped");
                 return false;
             }
@@ -2646,8 +2652,11 @@ impl State {
                             .iter()
                             .find(|u| u.root == kind)
                             .map_or(0, |u| self.view_address(compute, u.slot, u.dword));
-                        let gpu = crate::rt::structure(list, address);
+                        let gpu = if t.rays_miss || t.tracer.is_some_and(crate::rt::missing) { 0 } else { crate::rt::structure(list, address) };
                         crate::rt::bound(gpu != 0);
+                        if let Some(n) = t.tracer {
+                            crate::rt::bound_for(n, slot - crate::shader_replace::RTAS, address, gpu != 0);
+                        }
                         self.put_view(l, compute, crate::rootcache::Kind::Srv, param, gpu);
                         continue;
                     }
@@ -2674,7 +2683,12 @@ impl State {
                         match self.heap_buffers(list) {
                             // (The table lives as long as the heap the list
                             // holds.)
-                            Some(gpu) => self.put_view(l, compute, crate::rootcache::Kind::Srv, param, gpu),
+                            // (A program of larp's translation: the strides
+                            // alone, `descriptor::host::LARP_STRIDES`.)
+                            Some(gpu) => {
+                                let at = if t.larp { u64::from(crate::descriptor::host::LARP_STRIDES) } else { 0 };
+                                self.put_view(l, compute, crate::rootcache::Kind::Srv, param, gpu + at)
+                            }
                             None => once!("a shader picks buffers from a view heap that is not set"),
                         }
                         continue;
@@ -3856,6 +3870,21 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        // Host ray tracing: a program of our own translation that walks a
+        // structure (it takes a structure view's address) has none to walk:
+        // the title's structure memory holds nothing. Counted by program.
+        if crate::rt::on()
+            && let Some((hash, places)) = crate::pipeline::address_taker(self.pipeline as This)
+        {
+            let structure = places.iter().any(|&(slot, dword)| match self.roots_ref(true).get(usize::from(slot)) {
+                Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(dword) * 4)
+                    .is_some_and(|v| matches!(v, crate::descriptor::View::Shader(_, Some(d)) if d[1] == 11)),
+                _ => false,
+            });
+            if structure {
+                crate::rt::walker(hash, [x, y, z]);
+            }
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
@@ -4967,6 +4996,12 @@ impl State {
                                 if table_by_content() { "on" } else { "off" },
                                 template_text(f),
                                 format!("{}; {}", apart_text(f), table_places_line(f))
+                            );
+                            tracing::info!(
+                                "draws dropped per frame for want of free table slots: {:.2} (a table), {:.2} (a table's constant buffer); the highest title slot a view was made at so far: {}",
+                                NO_SLOTS[0].swap(0, Ordering::Relaxed) as f64 / f,
+                                NO_SLOTS[1].swap(0, Ordering::Relaxed) as f64 / f,
+                                crate::descriptor::host::HIGHEST_SLOT.load(Ordering::Relaxed),
                             );
                             kept_line(f);
                             if table_census::on() {

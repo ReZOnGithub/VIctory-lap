@@ -949,11 +949,18 @@ pub fn to_ours(l: HostShader) -> victory_shader::emit::HostShader {
 /// replacement, or where it is refused (said why): our own translation is
 /// used then.
 pub fn replaced(hash: &str, stage: &str, container: &[u8]) -> Option<victory_shader::emit::HostShader> {
-    if !has(hash, stage) {
+    let file = has(hash, stage);
+    if !file && !larp_translates(hash, stage) {
         return None;
     }
     let mut host = match larp_shader::emit::translate(container) {
         Ok(host) => host,
+        // (One without a replacement: ours translates it.)
+        Err(e) if !file => {
+            LARP_COMPUTE[1].fetch_add(1, Relaxed);
+            tracing::info!(hash, stage, error = %e, "larp's translator does not translate the program: ours does");
+            return None;
+        }
         Err(e) => {
             let native = Container::parse(container)
                 .ok()
@@ -972,6 +979,54 @@ pub fn replaced(hash: &str, stage: &str, container: &[u8]) -> Option<victory_sha
             }
         }
     };
-    apply(hash, stage, &mut host)?;
+    if file {
+        apply(hash, stage, &mut host)?;
+    } else {
+        // What the host does not give a program of larp's translation: a
+        // 16-bit view shown as its unsigned twin (`half_views`), and title
+        // memory by address in larp's form (our directory marks pages).
+        let memory = host.root_srvs.contains(&larp_shader::emit::SLOT_MEMORY) || host.root_uavs.contains(&larp_shader::emit::SLOT_FAULTS);
+        let structures = host.root_srvs.iter().any(|&s| is_rtas_slot(s));
+        if !host.half_views.is_empty() || memory || structures {
+            LARP_COMPUTE[2].fetch_add(1, Relaxed);
+            tracing::info!(hash, stage, halves = host.half_views.len(), memory, structures, "a program of larp's translation the host does not serve: ours translates it");
+            return None;
+        }
+        let n = LARP_COMPUTE[0].fetch_add(1, Relaxed) + 1;
+        if n.is_power_of_two() || n.is_multiple_of(500) {
+            tracing::info!(
+                translated = n,
+                not_translated = LARP_COMPUTE[1].load(Relaxed),
+                left_to_ours = LARP_COMPUTE[2].load(Relaxed),
+                "compute programs under larp's translator (host ray tracing)"
+            );
+        }
+    }
     Some(to_ours(host))
+}
+
+/// Compute programs larp's translator took, those it did not translate and
+/// those left to ours for what they need of the host.
+static LARP_COMPUTE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Diagnostics: whether program `hash` of `stage`, which has no
+/// replacement, is translated by larp's translator all the same:
+/// `VICTORY_LARP_COMPUTE_ONLY=<hash,..>` names compute programs (by the
+/// start of their hashes) while the host builds the title's structures
+/// (`crate::rt`). For finding programs our translation of which differs
+/// from larp's in effect (its fixes by program,
+/// `larp_shader::emit::by_hash`). Not a way to run: with every compute
+/// program so translated the picture is black here (run lc1), and no
+/// subset tried has changed the picture's fault (runs lc2, lc3).
+fn larp_translates(hash: &str, stage: &str) -> bool {
+    static ONLY: OnceLock<Option<Vec<String>>> = OnceLock::new();
+    let only = ONLY.get_or_init(|| {
+        std::env::var("VICTORY_LARP_COMPUTE_ONLY").ok().map(|v| v.split(',').map(|h| h.trim().to_owned()).collect())
+    });
+    let Some(only) = only else { return false };
+    stage == "compute"
+        && !LEFT_OUT.contains(&hash)
+        && crate::descriptor::host::larp_heap()
+        && crate::rt::on()
+        && only.iter().any(|h| !h.is_empty() && hash.starts_with(h.as_str()))
 }
