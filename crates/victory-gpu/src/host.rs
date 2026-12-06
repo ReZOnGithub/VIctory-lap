@@ -10025,7 +10025,15 @@ impl HostList {
     pub(crate) fn defer_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: (usize, u32)) {
         self.deferred()
             .steps()
-            .push(Step::Fill(dst as usize, src as usize, len, Some(card_steps::FillTo::Slot(slot.0, slot.1))));
+            .push(Step::Fill(dst as usize, src as usize, len, Some(card_steps::FillTo::Slot(slot.0, slot.1, false))));
+    }
+
+    /// As [`HostList::defer_constants`], for a slot that shows the bytes
+    /// through a raw buffer view.
+    pub(crate) fn defer_raw_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: (usize, u32)) {
+        self.deferred()
+            .steps()
+            .push(Step::Fill(dst as usize, src as usize, len, Some(card_steps::FillTo::Slot(slot.0, slot.1, true))));
     }
 
     /// As [`HostList::defer_fill`], for the beginning of a buffer

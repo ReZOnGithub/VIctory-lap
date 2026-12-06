@@ -933,6 +933,19 @@ pub(crate) fn constant_slot(
     }
 }
 
+/// As [`constant_slot`], for a slot that shows bytes through a raw buffer
+/// view: `len` bytes of `buffer` from byte `offset` (on 16 bytes).
+#[cfg(windows)]
+pub(crate) fn raw_slot(heap: usize, index: u32, buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, offset: u64, len: u64) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    if heaps.iter().any(|&(_, _, h)| h == heap)
+        // SAFETY: registered heaps are live (removed when dropped).
+        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+    {
+        host.raw_at(index, buffer, offset, len.next_multiple_of(256));
+    }
+}
+
 #[cfg(windows)]
 impl Drop for Heap {
     fn drop(&mut self) {

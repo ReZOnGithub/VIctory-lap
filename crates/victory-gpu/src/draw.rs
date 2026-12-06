@@ -6321,7 +6321,7 @@ fn constant_slot(
             return;
         };
         let slot = (std::ptr::from_ref(heap) as usize, index);
-        list.defer_constants(to, address as *const u8, size as usize, slot);
+        list.defer_raw_constants(to, address as *const u8, size as usize, slot);
         // SAFETY: a live buffer.
         let base = unsafe { buffer.GetGPUVirtualAddress() };
         host.raw_at(index, &buffer, gpu - base, view);

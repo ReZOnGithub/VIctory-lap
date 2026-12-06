@@ -119,7 +119,10 @@ const MOST: usize = 12288;
 pub(super) enum FillTo {
     /// A descriptor slot that shows the fill's memory, and nothing else does
     /// (title heap, slot): it is made to show our buffer instead.
-    Slot(usize, u32),
+    /// With `true`: the slot shows the bytes through a raw buffer view (a
+    /// table's constants for a program under larp's contract,
+    /// `crate::draw` `constant_slot`), not a constant buffer view.
+    Slot(usize, u32, bool),
     /// A buffer the card can write, filled from its beginning.
     Buffer(ID3D12Resource),
 }
@@ -528,8 +531,8 @@ struct Op {
 enum To {
     /// A host copy, and the title address.
     Copy(Arc<Shadow>, usize),
-    /// A descriptor slot (title heap, slot).
-    Slot(usize, u32),
+    /// A descriptor slot (title heap, slot; whether it shows raw bytes).
+    Slot(usize, u32, bool),
     /// A buffer's beginning.
     Buffer(ID3D12Resource),
 }
@@ -933,7 +936,7 @@ impl Host {
                     To::Copy(to, dst)
                 }
                 _ => match fill_to(runs, steps[i]) {
-                    Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
+                    Some(FillTo::Slot(heap, index, raw)) => To::Slot(heap, index, raw),
                     Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
                     None => continue,
                 },
@@ -1006,11 +1009,15 @@ impl Host {
         let parts = if ops.len() < 256 { 1 } else { 8 };
         crate::land::each_under(parts, &|part| {
             for op in &ops {
-                if let To::Slot(heap, index) = &op.to
+                if let To::Slot(heap, index, raw) = &op.to
                     && *index as usize / 4 % parts == part
                 {
                     // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+                    if *raw {
+                        crate::descriptor::raw_slot(*heap, *index, &own.between, op.at, op.len as u64);
+                    } else {
+                        crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+                    }
                 }
             }
         });
