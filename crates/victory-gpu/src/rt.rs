@@ -73,6 +73,7 @@ struct Ready {
     device: ID3D12Device5,
     decode: Pass,
     positions: Pass,
+    fill: Pass,
 }
 
 // SAFETY: D3D12 objects, free-threaded.
@@ -115,6 +116,7 @@ fn ready() -> Option<&'static Ready> {
             Some(Ready {
                 decode: pass(DECODE, "packed indices decoded")?,
                 positions: pass(POSITIONS, "quantised positions decoded")?,
+                fill: pass(FILL, "the instance array that names no copy")?,
                 device,
             })
         })
@@ -701,6 +703,23 @@ fn record_jobs(l: &HostList, mut jobs: Vec<Job>) -> bool {
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
     let frame = crate::frame::current();
     let mut passes = false;
+    // Once: the instance array that names no copy is filled ([`positions`]).
+    if let Some(stub) = stub()
+        && FILLED.compare_exchange(0, frame.max(1), Relaxed, Relaxed).is_ok()
+    {
+        // SAFETY: an open list and a live buffer of ours, in unordered access.
+        unsafe {
+            l.list.SetComputeRootSignature(&ready.fill.root);
+            l.list.SetPipelineState(&ready.fill.pso);
+            let constants = [NO_COPIES, 0, 0, 0];
+            l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            l.list.SetComputeRootUnorderedAccessView(1, stub.none.GetGPUVirtualAddress());
+            l.list.Dispatch(NO_COPIES.div_ceil(64), 1, 1);
+            l.list.ResourceBarrier(&[uav_barrier()]);
+        }
+        l.keep(&stub.none);
+        passes = true;
+    }
     // The transforms, 48 bytes each in the list's upload memory, on 16 bytes.
     let transforms: usize = jobs.iter().map(|j| j.transforms.len()).sum();
     if transforms > 0 {
@@ -923,6 +942,70 @@ fn record_jobs(l: &HostList, mut jobs: Vec<Job>) -> bool {
     settle();
     passes
 }
+
+/// What a replacement that reads the hit triangle's positions binds beside
+/// its structure views (larp's `rt.rs`: per top level an instance array, a
+/// dword an instance, the offset of its bottom level's copy of its
+/// triangles' positions in the pool or `0xFFFFFFFF` for none; the pool; the
+/// counters it adds to). No copies of positions are kept here: every
+/// instance of every top level reads "none", which the replacements take
+/// as larp's own "no room for its copy".
+struct Stub {
+    /// [`NO_COPIES`] dwords of `0xFFFFFFFF` ([`FILL`]).
+    none: ID3D12Resource,
+    /// The pool: nothing reads it.
+    pool: ID3D12Resource,
+    /// The counters: 64 KiB the replacements add to, never read.
+    counts: ID3D12Resource,
+}
+
+// SAFETY: D3D12 objects, free-threaded.
+unsafe impl Send for Stub {}
+// SAFETY: as above.
+unsafe impl Sync for Stub {}
+
+/// Instances the array that names no copy has dwords for.
+const NO_COPIES: u32 = 1 << 20;
+
+/// The frame the array was filled in (0: not yet).
+static FILLED: AtomicU64 = AtomicU64::new(0);
+
+fn stub() -> Option<&'static Stub> {
+    static STUB: OnceLock<Option<Stub>> = OnceLock::new();
+    STUB.get_or_init(|| {
+        Some(Stub {
+            none: buffer(u64::from(NO_COPIES) * 4, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "the instance array that names no copy")?,
+            pool: buffer(64 << 10, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "the pool of positions (none kept)")?,
+            counts: buffer(64 << 10, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "the replacements' counters")?,
+        })
+    })
+    .as_ref()
+}
+
+/// For a dispatch of a replacement that reads positions: the host
+/// addresses of the instance array, the pool and the counters; `None`
+/// until the array has been filled and the lists sent before that have run.
+pub(crate) fn positions() -> Option<[u64; 3]> {
+    let filled = FILLED.load(Relaxed);
+    if filled == 0 || filled + SETTLE > crate::frame::current() {
+        return None;
+    }
+    let stub = stub()?;
+    // SAFETY: live buffers, kept for the process's life.
+    Some(unsafe { [stub.none.GetGPUVirtualAddress(), stub.pool.GetGPUVirtualAddress(), stub.counts.GetGPUVirtualAddress()] })
+}
+
+/// `count` dwords of `0xFFFFFFFF` from the start of u0.
+const FILL: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), UAV(u0)"
+cbuffer C : register(b0) { uint count; uint unused0; uint unused1; uint unused2; };
+RWByteAddressBuffer outb : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x < count) outb.Store(4u * id.x, 0xFFFFFFFFu);
+}
+"#;
 
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top
 /// level, `geometries` for a bottom level.

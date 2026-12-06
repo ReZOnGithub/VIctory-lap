@@ -187,27 +187,24 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
     if only.as_ref().is_some_and(|l| !named(l)) || not.as_ref().is_some_and(named) {
         return None;
     }
+    if LEFT_OUT.contains(&hash) && !only.as_ref().is_some_and(named) {
+        return None;
+    }
     // One that traces structures only where the host builds them
-    // (`crate::rt`). Not yet: one that reads the hit triangle's positions
-    // (no pool of them is kept).
+    // (`crate::rt`). (One that reads the hit triangle's positions is told
+    // there are none: `crate::rt::positions`.)
     let traces = !file.views.is_empty() || file.heap;
-    (!traces || crate::rt::on() && !positions(file)).then_some(file)
+    (!traces || crate::rt::on()).then_some(file)
 }
 
-/// Whether a replacement reads the hit triangle's positions.
-fn positions(file: &File) -> bool {
-    file.views.iter().any(|v| v.positions)
-}
-
-/// Whether program `hash` of `stage` has a replacement that traces the
-/// host's structures which the host cannot serve yet (it reads the hit
-/// triangle's positions): with the host's structures on, the program's own
-/// translation would walk console structures that are not there, so its
-/// dispatches are left out.
-pub fn unserved(hash: &str, stage: &str) -> bool {
-    crate::rt::on()
-        && STAGES.iter().find(|s| s.0 == stage).and_then(|s| files().get(&(hash.to_owned(), s.0))).is_some_and(positions)
-}
+/// The compiler of this card's driver does not come to an end of the
+/// replacement for the tiled sun shadow cascades: its pipeline stays in the
+/// making and the process's memory grows by gigabytes a second (52 to 73 GB
+/// private against 27, runs sr0 to sr8 and rt11 to rt14; run rt14 ended out
+/// of memory and the PC went down after rt13). Our own translation of the
+/// program draws right. `VICTORY_SHADER_REPLACE_ONLY` naming it uses it all
+/// the same.
+const LEFT_OUT: [&str; 1] = ["191ecaed66eea3b1"];
 
 /// Whether program `hash` of `stage` has a usable replacement.
 pub fn has(hash: &str, stage: &str) -> bool {

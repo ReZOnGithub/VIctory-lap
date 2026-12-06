@@ -533,7 +533,9 @@ impl HostPipeline {
                     // and the structures, registers no root parameter of
                     // the title's has.)
                     let ours = if uav {
-                        slot == victory_shader::emit::SLOT_FAULTS
+                        // (Larp's contract: the instance arrays, the pool of
+                        // positions and the counters, from 248 on.)
+                        slot == victory_shader::emit::SLOT_FAULTS || slot >= crate::shader_replace::RTAS
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_MEMORY

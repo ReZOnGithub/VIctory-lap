@@ -5676,6 +5676,16 @@ fn late_line(frames: f64) {
     card_steps::log(frames);
     crate::port::log(frames);
     crate::port_cbv::log(frames);
+    {
+        let [placed, copied] = crate::draw::raw_placed();
+        if placed + copied > 0 {
+            tracing::info!(
+                "replaced programs' table constants per frame: {:.0} viewed raw where they are in their host copy, {:.0} copied into scratch memory first",
+                placed as f64 / frames.max(1e-9),
+                copied as f64 / frames.max(1e-9)
+            );
+        }
+    }
     crate::watch::port_guard_line(frames);
     crate::port_journal::line(frames);
     crate::picked::log(frames);

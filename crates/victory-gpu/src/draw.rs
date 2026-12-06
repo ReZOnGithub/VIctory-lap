@@ -2718,6 +2718,23 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if t.larp && slot >= crate::shader_replace::RTAS && slot != victory_shader::emit::SLOT_FAULTS {
+                    // Larp's contract, for a replacement that reads the hit
+                    // triangle's positions: its top levels' instance arrays
+                    // (u248 to u251), the pool (u254) and the counters
+                    // (u252): `crate::rt::positions`.
+                    let Some([none, pool, counts]) = crate::rt::positions() else {
+                        // (Not filled yet: the world's first frames.)
+                        return false;
+                    };
+                    let gpu = match slot {
+                        254 => pool,
+                        252 => counts,
+                        _ => none,
+                    };
+                    self.put_view(l, compute, crate::rootcache::Kind::Uav, param, gpu);
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
@@ -6249,6 +6266,26 @@ fn constant_slot(
     // Larp's contract (`crate::shader_replace`): the program reads the
     // constants as raw bytes through the slot, from byte 0 of a raw view.
     if RAW_CONSTANTS.get() {
+        // Where they are in their host copy, as a buffer view is: a raw view
+        // begins on 16 bytes, which the console's constants do, and the
+        // range is brought up to date at the list's submission with what
+        // else the list reads of that copy. (Copied into the list's scratch
+        // memory instead, each table of each draw took the whole of its
+        // constant buffers again: the lists' scratch grew to tens of GB of
+        // committed memory, 52 to 73 GB private against 28, and run rt14
+        // ended out of memory.)
+        if let Some(shadow) = crate::shadow::find(address, u64::from(size)).filter(|s| !s.in_place()) {
+            // SAFETY: a live buffer.
+            let base = unsafe { shadow.buffer.GetGPUVirtualAddress() };
+            let offset = shadow.gpu(address) - base;
+            if offset.is_multiple_of(16) && shadow.left(address) >= u64::from(size) {
+                shadow.refresh(list, address, u64::from(size));
+                host.raw_at(index, &shadow.buffer, offset, u64::from(size).next_multiple_of(4));
+                RAW_PLACED[0].fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        RAW_PLACED[1].fetch_add(1, Ordering::Relaxed);
         // (All of them: a raw view has no limit of 64 KiB, and the program
         // reads what the console's view shows.)
         let view = u64::from(size).next_multiple_of(256);
@@ -6270,6 +6307,16 @@ fn constant_slot(
     let slot = (std::ptr::from_ref(heap) as usize, index);
     list.defer_constants(to, address as *const u8, size as usize, slot);
     host.constant_at(index, &buffer, gpu, size);
+}
+
+/// Since the last frame line: constant buffers of replaced programs' tables
+/// viewed raw where they are, and copied into scratch memory first (no host
+/// copy holds them, or not on 16 bytes of it).
+static RAW_PLACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`RAW_PLACED`], taken.
+pub(crate) fn raw_placed() -> [u64; 2] {
+    [RAW_PLACED[0].swap(0, Ordering::Relaxed), RAW_PLACED[1].swap(0, Ordering::Relaxed)]
 }
 
 /// The two buffers larp's contract adds for a program with a replacement

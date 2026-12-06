@@ -218,9 +218,6 @@ fn translate(container: &[u8], hash: &str, stage: &str) -> Result<Translated, St
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    if crate::shader_replace::unserved(hash, stage) {
-        return Err("it walks ray-tracing structures, and its replacement reads the hit triangle's positions, which the host does not keep yet: left out".to_owned());
-    }
     // A program with a replacement shader: its code, and the interface of
     // larp's translation it was written against.
     let replaced = crate::shader_replace::replaced(hash, stage, container);
