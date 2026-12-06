@@ -4025,6 +4025,23 @@ impl HostHeap {
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
+    /// Makes title slot `index` again from its record at `handle`, if that
+    /// is still the record of `key`: the ray-tracing structure its view
+    /// names has a host structure now (`crate::rt::settle`).
+    pub(crate) fn remake_structure(&self, index: u32, handle: u64, key: u64) {
+        if record_key(handle) != key {
+            return;
+        }
+        {
+            let _held = self.made.lock(index);
+            if self.made.get(index) == Some(key) {
+                self.quick_is(index, 0);
+                self.made.set(index, 0);
+            }
+        }
+        self.mirror(index, handle, true);
+    }
+
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
@@ -4072,6 +4089,15 @@ impl HostHeap {
             }
             return None;
         };
+        // A view of a ray-tracing structure the host has not built yet
+        // shows a null one: made again once it is (`crate::rt::settle`).
+        if shown != key
+            && let View::Shader(_, Some(d)) = &view
+            && d[1] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32
+            && crate::rt::on()
+        {
+            crate::rt::slot_shows(std::ptr::from_ref(self) as usize, index, handle, key, u64::from(d[4]) | u64::from(d[5]) << 32);
+        }
         if shown != key {
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
@@ -5280,6 +5306,26 @@ fn make_twinned(
                 }
             }
             Some(Some(shadow.buffer.clone()))
+        }
+        View::Shader(_, Some(d)) if d[1] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32 && crate::rt::on() => {
+            // A view of a ray-tracing structure: the host's top level for
+            // the title's address (`crate::rt`), for the programs that pick
+            // structures from the heap; a null structure (every ray misses)
+            // until the host has built one there.
+            let shown = crate::rt::shown(u64::from(d[4]) | u64::from(d[5]) << 32);
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_UNKNOWN,
+                ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV {
+                        Location: shown.as_ref().map_or(0, |s| s.1),
+                    },
+                },
+            };
+            // SAFETY: a slot of our heap; a structure view names no resource.
+            unsafe { device.CreateShaderResourceView(None, Some(&srv), at) };
+            Some(shown.map(|s| s.0))
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;

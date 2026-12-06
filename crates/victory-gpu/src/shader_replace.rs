@@ -188,12 +188,25 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
         return None;
     }
     // One that traces structures only where the host builds them
-    // (`crate::rt`). Not yet: one that picks structures from the view heap
-    // (the title's slots do not show the host's), or reads the hit
-    // triangle's positions (no pool of them is kept).
+    // (`crate::rt`). Not yet: one that reads the hit triangle's positions
+    // (no pool of them is kept).
     let traces = !file.views.is_empty() || file.heap;
-    let unserved = file.heap || file.views.iter().any(|v| v.positions);
-    (!traces || crate::rt::on() && !unserved).then_some(file)
+    (!traces || crate::rt::on() && !positions(file)).then_some(file)
+}
+
+/// Whether a replacement reads the hit triangle's positions.
+fn positions(file: &File) -> bool {
+    file.views.iter().any(|v| v.positions)
+}
+
+/// Whether program `hash` of `stage` has a replacement that traces the
+/// host's structures which the host cannot serve yet (it reads the hit
+/// triangle's positions): with the host's structures on, the program's own
+/// translation would walk console structures that are not there, so its
+/// dispatches are left out.
+pub fn unserved(hash: &str, stage: &str) -> bool {
+    crate::rt::on()
+        && STAGES.iter().find(|s| s.0 == stage).and_then(|s| files().get(&(hash.to_owned(), s.0))).is_some_and(positions)
 }
 
 /// Whether program `hash` of `stage` has a usable replacement.

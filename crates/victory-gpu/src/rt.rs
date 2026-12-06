@@ -134,6 +134,13 @@ struct Structure {
     /// The frame it was last built or updated in, or named by a top level's
     /// instances.
     used: Arc<AtomicU64>,
+    /// The frame its buffer was first built in.
+    first: u64,
+    /// A top level's: the bottom levels its instances name, as it was last
+    /// built. They live as long as it stands as that: the map may let go of
+    /// one (rebuilt elsewhere, or idle: [`sweep`]) while a top level built
+    /// before still names it, and tracing that top level reads it.
+    holds: Option<Arc<Vec<ID3D12Resource>>>,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and plain data.
@@ -149,8 +156,72 @@ fn map() -> std::sync::MutexGuard<'static, BTreeMap<u64, Structure>> {
 /// Frames after which a structure nothing built, updated or named is let go.
 const IDLE_FRAMES: u64 = 900;
 
+/// The bytes of a top level's buffer: it is never made again, so that a
+/// title slot that shows it ([`shown`]) shows it for good. Room for some
+/// 100,000 instances; a build that needs more is not made.
+const TOP_ROOM: u64 = 16 << 20;
+
+/// Frames from a top level's first build to its being shown in the title's
+/// slots: the lists sent before that build have run by then.
+const SETTLE: u64 = 4;
+
+/// A title slot whose view names a structure the host had not built when
+/// the slot was made: the host heap, the slot, the title's record and its
+/// key, the structure's address.
+struct Slot {
+    heap: usize,
+    index: u32,
+    handle: u64,
+    key: u64,
+    address: u64,
+}
+
+static SLOTS: Mutex<Vec<Slot>> = Mutex::new(Vec::new());
+
+/// The host top level a title slot's view of the structure at `address`
+/// shows: one built [`SETTLE`] frames ago or more.
+pub(crate) fn shown(address: u64) -> Option<(ID3D12Resource, u64)> {
+    let frame = crate::frame::current();
+    map().get(&address).filter(|s| s.top && s.first + SETTLE <= frame).map(|s| (s.buffer.clone(), s.gpu))
+}
+
+/// Title slot `index` of host heap `heap` was made from the record at
+/// `handle` (its `key`), a view of the structure at `address`: made again
+/// when the host has that structure, if it shows none yet.
+pub(crate) fn slot_shows(heap: usize, index: u32, handle: u64, key: u64, address: u64) {
+    if shown(address).is_some() {
+        return;
+    }
+    let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    slots.retain(|s| (s.heap, s.index) != (heap, index));
+    if slots.len() < 4096 {
+        slots.push(Slot { heap, index, handle, key, address });
+    }
+}
+
+/// Makes the title slots again whose structure the host has built since
+/// ([`slot_shows`]).
+fn settle() {
+    let ready: Vec<Slot> = {
+        let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        if slots.is_empty() {
+            return;
+        }
+        let (ready, wait): (Vec<Slot>, Vec<Slot>) = std::mem::take(&mut *slots).into_iter().partition(|s| shown(s.address).is_some());
+        *slots = wait;
+        ready
+    };
+    for s in ready {
+        // SAFETY: a title's view heap's host heap, which lives as long as
+        // the title's heap does (the title keeps its view heap).
+        let heap = unsafe { &*(s.heap as *const crate::descriptor::host::HostHeap) };
+        heap.remake_structure(s.index, s.handle, s.key);
+        count(SLOTS_SHOWN);
+    }
+}
+
 /// Counters since the last line ([`log`]).
-static C: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
+static C: [AtomicU64; 26] = [const { AtomicU64::new(0) }; 26];
 const BUILD_CALLS: usize = 0;
 const REHYDRATE_CALLS: usize = 1;
 const COPY_CALLS: usize = 2;
@@ -175,6 +246,8 @@ const R_HEADER: usize = 20;
 const UPDATE_WITHOUT: usize = 21;
 const COPIED: usize = 22;
 const COPY_WITHOUT: usize = 23;
+const TOP_TOO_LARGE: usize = 24;
+const SLOTS_SHOWN: usize = 25;
 
 /// Structure views bound for dispatches since the last line: with a host
 /// top level, and without one (a null structure).
@@ -763,20 +836,26 @@ fn record_jobs(l: &HostList, mut jobs: Vec<Job>) -> bool {
             map().remove(&job.dest).map(|s| crate::host::retire(s.buffer));
             continue;
         }
-        let (buffer, gpu, room, used) = match standing {
-            Some(s) if update || s.room >= info.ResultDataMaxSizeInBytes => (s.buffer, s.gpu, s.room, s.used),
+        let (buffer, gpu, room, used, first) = match standing {
+            Some(s) if update || s.room >= info.ResultDataMaxSizeInBytes => (s.buffer, s.gpu, s.room, s.used, s.first),
+            // (A top level keeps its buffer: [`TOP_ROOM`].)
+            Some(_) if job.top => {
+                count(TOP_TOO_LARGE);
+                continue;
+            }
             _ => {
-                // (A top level grows by a few instances a frame: with room
-                // for a quarter more, it is built where it stands.)
-                let room = (info.ResultDataMaxSizeInBytes + info.ResultDataMaxSizeInBytes / if job.top { 4 } else { 64 })
-                    .next_multiple_of(64 << 10);
+                let room = if job.top {
+                    TOP_ROOM.max(info.ResultDataMaxSizeInBytes.next_multiple_of(64 << 10))
+                } else {
+                    (info.ResultDataMaxSizeInBytes + info.ResultDataMaxSizeInBytes / 64).next_multiple_of(64 << 10)
+                };
                 let Some(b) = buffer(room, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, "a structure") else {
                     map().remove(&job.dest).map(|s| crate::host::retire(s.buffer));
                     continue;
                 };
                 // SAFETY: a live buffer.
                 let gpu = unsafe { b.GetGPUVirtualAddress() };
-                (b, gpu, room, Arc::new(AtomicU64::new(frame)))
+                (b, gpu, room, Arc::new(AtomicU64::new(frame)), frame)
             }
         };
         used.store(frame, Relaxed);
@@ -784,11 +863,17 @@ fn record_jobs(l: &HostList, mut jobs: Vec<Job>) -> bool {
         let need = if update { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
         let scratch = scratch_len;
         scratch_len += need.max(1).next_multiple_of(256);
-        let structure = Structure { buffer: buffer.clone(), gpu, room, top: job.top, updatable: flags & 1 != 0, used };
-        if let Some(old) = map().insert(job.dest, structure)
-            && old.gpu != gpu
-        {
-            crate::host::retire(old.buffer);
+        let holds = job.top.then(|| Arc::new(job.named.clone()));
+        let structure = Structure { buffer: buffer.clone(), gpu, room, top: job.top, updatable: flags & 1 != 0, used, first, holds };
+        if let Some(old) = map().insert(job.dest, structure) {
+            // What the top level named before: let go once the lists sent
+            // before this build have run.
+            if let Some(holds) = old.holds {
+                crate::host::retire(holds);
+            }
+            if old.gpu != gpu {
+                crate::host::retire(old.buffer);
+            }
         }
         count(if job.top {
             TOPS
@@ -835,6 +920,7 @@ fn record_jobs(l: &HostList, mut jobs: Vec<Job>) -> bool {
         drop(b.buffer);
     }
     sweep(frame);
+    settle();
     passes
 }
 
@@ -875,7 +961,8 @@ fn sweep(frame: u64) {
     }
     let mut gone = Vec::new();
     map().retain(|_, s| {
-        let keep = s.used.load(Relaxed) + IDLE_FRAMES >= frame;
+        // (A top level stays: title slots may show it.)
+        let keep = s.top || s.used.load(Relaxed) + IDLE_FRAMES >= frame;
         if !keep {
             gone.push(s.buffer.clone());
         }
@@ -897,11 +984,18 @@ pub(crate) fn structure(l: &HostList, address: u64) -> u64 {
     }
     let found = map().get(&address).filter(|s| s.top).map(|s| {
         s.used.store(crate::frame::current(), Relaxed);
-        (s.buffer.clone(), s.gpu)
+        (s.buffer.clone(), s.gpu, s.holds.clone())
     });
     match found {
-        Some((buffer, gpu)) => {
+        Some((buffer, gpu, holds)) => {
             l.keep(&buffer);
+            // (And what it names, while this list may run.)
+            if let Some(holds) = holds {
+                // (Held by the list's step until its reset: the step does nothing.)
+                l.defer_host(move || {
+                    let _ = &holds;
+                });
+            }
             gpu
         }
         None => 0,
@@ -929,7 +1023,7 @@ fn log() {
          bottom level not there); {:.0} packed index buffers and {:.0} quantised vertex buffers decoded; refused: {:.0} unreadable, {:.0} \
          layout, {:.0} procedural, {:.0} vertex format, {:.0} index format, {:.0} alignment, {:.0} no host copy, {:.0} no header; {:.0} \
          calls on a list that records nowhere, {:.0} buffers not made, {:.0} structures let go as idle; there are {structures} host \
-         structures ({tops} top levels) in {} MB; structure views bound for dispatches: {:.0} with a host top level, {:.0} without",
+         structures ({tops} top levels) in {} MB; structure views bound for dispatches: {:.0} with a host top level, {:.0} without; {:.0} top-level builds past their buffer's room, {:.0} title slots made to show a top level",
         s(BUILD_CALLS),
         s(REHYDRATE_CALLS),
         s(COPY_CALLS),
@@ -956,6 +1050,8 @@ fn log() {
         bytes >> 20,
         BOUND[0].swap(0, Relaxed) as f64 / secs,
         BOUND[1].swap(0, Relaxed) as f64 / secs,
+        s(TOP_TOO_LARGE),
+        s(SLOTS_SHOWN),
     );
     let _ = c[COPIED];
 }
