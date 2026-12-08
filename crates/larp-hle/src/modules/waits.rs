@@ -34,9 +34,12 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
         .and_then(|base| caller.checked_sub(base))
         .unwrap_or(0);
     // SAFETY: plain wait.
+    // With the wake trace: a sleep is a wait nobody ends (handle 0).
+    larp_gpu::waketrace::event(larp_gpu::waketrace::WAIT, place << 32, 0);
     let calls = larp_gpu::framewaits::title_sleep(place, ms, || unsafe {
         windows_sys::Win32::System::Threading::Sleep(ms)
     });
+    larp_gpu::waketrace::event(larp_gpu::waketrace::WOKE, place << 32, 0);
     // With the sums on: whose loop the place is, by the stack of its 1st, 64th and 4096th call.
     if matches!(calls, 1 | 64 | 4096) {
         let base = runtime::main_image().unwrap_or(0);

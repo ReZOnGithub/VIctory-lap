@@ -26,6 +26,7 @@ pub mod speech;
 pub mod storage;
 pub mod theme;
 pub mod waits;
+pub mod waketrace;
 pub mod xasync;
 pub mod xg;
 pub mod xgame;
@@ -64,6 +65,7 @@ pub(crate) fn all_with(title_memory: bool) -> Vec<HleModule> {
         net::module(),
         placement::module(),
         waits::module(),
+        waketrace::module(),
         xmem::module(),
         xsystem::module(),
     ];

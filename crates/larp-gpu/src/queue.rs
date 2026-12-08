@@ -1182,6 +1182,8 @@ extern "system" fn present(
     crate::copystat::present_begins();
     #[cfg(windows)]
     crate::profile::frame();
+    #[cfg(windows)]
+    crate::waketrace::event(crate::waketrace::PRESENT, 0, 0);
     #[cfg(feature = "diagnostics")]
     crate::passrec::present_begins();
     // The present is sent ahead too: what waits for a value a flight will
