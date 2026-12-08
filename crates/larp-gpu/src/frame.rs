@@ -49,11 +49,20 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
+    let asked = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    tracing::info!(?interval, "frame interval: asked by the title");
+    // The title has intervals for 30, 40 and 60 frames a second, and takes the next shorter one for
+    // a rate between (60 for 45): the rate asked for (`LARP_FRAME_RATE`) is then kept by this clock,
+    // whose ticks the title's flip waits follow.
+    static RATE: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    let rate = *RATE.get_or_init(|| {
+        let rate = std::env::var("LARP_FRAME_RATE").ok()?.trim().parse::<f64>().ok()?;
+        (1.0..=1000.0).contains(&rate).then(|| Duration::from_secs_f64(1.0 / rate))
+    });
+    let interval = rate.map_or(asked, |rate| asked.max(rate));
+    tracing::info!(?asked, ?interval, "frame interval: asked by the title");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
