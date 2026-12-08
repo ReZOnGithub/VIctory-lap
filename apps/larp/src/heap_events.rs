@@ -440,7 +440,7 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
         });
         walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
             if memory != 0 && memory != held.kept && !freed.contains(&memory) {
-                heapfeed::written(memory, page, Event::TransientRetired);
+                heapfeed::written_behind(memory, page, Event::TransientRetired);
             }
         });
     }
@@ -451,7 +451,7 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
         && let Some(mark) = MARKS.pool(t, image).and_then(|p| p.mark(memory))
         && mark.load(Ordering::Acquire) == cursor
     {
-        heapfeed::written(memory, cursor - memory, Event::TransientRetired);
+        heapfeed::written_behind(memory, cursor - memory, Event::TransientRetired);
     }
 }
 
@@ -478,7 +478,7 @@ fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
         }
     };
     if top > memory {
-        heapfeed::written(memory, top - memory, Event::TransientRelease);
+        heapfeed::written_behind(memory, top - memory, Event::TransientRelease);
     }
 }
 

@@ -12538,6 +12538,13 @@ impl HostList {
 
     /// Notes a pipeline the list binds.
     pub(crate) fn used_pipeline(&self, name: &str) {
+        // Once per list for a pipeline, told by where its name lies (the name lives as long as
+        // the pipeline, which the list holds): the set of names is searched by comparing them,
+        // some forty bytes alike at their start, and a list of the ordered passes binds 1,400
+        // times (0.6 ms of that task in one profile).
+        if !self.first(name.as_ptr() as usize) {
+            return;
+        }
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
@@ -13223,8 +13230,12 @@ impl HostList {
         let mut deferred = self.deferred();
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them.
-        if deferred.kept_ids.insert(object.as_raw() as usize)
-            && let Ok(object) = object.cast::<windows::core::IUnknown>()
+        let raw = object.as_raw();
+        if deferred.kept_ids.insert(raw as usize)
+            // SAFETY: an interface pointer counts its object's references as its `IUnknown`
+            // does: one more is held, through it (no query for the interface: 0.8 ms a frame
+            // of queries over the recording threads in one profile).
+            && let Some(object) = unsafe { windows::core::IUnknown::from_raw_borrowed(&raw) }.cloned()
         {
             deferred.kept.push(object);
         }

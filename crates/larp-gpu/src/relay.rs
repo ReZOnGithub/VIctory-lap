@@ -10,10 +10,17 @@
 //! makes on the list, in the order written. The task's thread goes on with the layer's own work
 //! meanwhile.
 //!
+//! The render thread is marked too, through a frame's phases: as it hands the tasks' lists on it
+//! opens, writes and closes a list of barriers for each, between the last task's end and the
+//! frame's (0.95 +-0.23 ms a frame at the house's heavy view, word against word). And a marked
+//! thread leaves the copies of the transient pages it announces to its relay ([`job`]).
+//!
 //! What keeps this the list it was:
 //! - Every method the proxy does not write down is made as before, on the caller's thread, once
-//!   the ring is empty: `Close`, `Reset`, the queries of interfaces, everything with a result,
-//!   and whatever is rare. So is every call from a thread that is not marked.
+//!   the ring is empty (and the caller's own ring, whichever list it wrote for): the queries of
+//!   interfaces, everything with a result, and whatever is rare. So is every call from a thread
+//!   that is not marked. `Close` and `Reset` are written down, their result taken to be success
+//!   and looked at by the relay's thread (0.88 +-0.17 ms at the heavy view).
 //! - Memory an argument points at is copied into the ring with the call (viewports, rectangles,
 //!   barrier groups and their barriers, constants); objects are named by their pointers, which
 //!   the layer keeps alive until the list is reset, as the host asks of whoever records.
@@ -86,6 +93,13 @@ impl Proxy {
         if !relay.is_null() {
             // SAFETY: a relay is a static.
             unsafe { (*relay).drain() };
+        }
+        // What the calling thread wrote for its other lists is made first too: a list's
+        // `Reset` takes an allocator whose list before must be closed by then.
+        let mine = MINE.get();
+        if !mine.is_null() && mine != relay.cast_const() {
+            // SAFETY: as above.
+            unsafe { (*mine).drain() };
         }
     }
 
@@ -244,6 +258,35 @@ unsafe extern "system" fn plain<const S: usize, const N: usize>(this: *mut Proxy
     }
 }
 
+/// `Close` and `Reset`, written down like the rest for a marked thread: their result is taken to
+/// be success there, and the relay's thread says so in the log if it was not (a list that
+/// failed to close or to open is as lost either way; nothing recovers from it).
+unsafe extern "system" fn opened_or_closed<const S: usize, const N: usize>(this: *mut Proxy, a: u64, b: u64) -> u64 {
+    // SAFETY: a live proxy; `Close()` and `Reset(allocator, state)`.
+    unsafe {
+        let p = &*this;
+        if study_sync_ends() {
+            p.settle();
+            return p.direct(S, [a, b, 0, 0, 0, 0]);
+        }
+        match p.relaying() {
+            Some(relay) => {
+                relay.write(p.real, S | CHECKED, &[a, b][..N], &[]);
+                0
+            }
+            None => p.direct(S, [a, b, 0, 0, 0, 0]),
+        }
+    }
+}
+
+/// Study "ends": `Close` and `Reset` made by the caller, as every method not written down.
+fn study_sync_ends() -> bool {
+    crate::ab::study("ends") == Some(false)
+}
+
+/// A record's mark: the method answers with a result, which is looked at.
+const CHECKED: usize = 0x8000;
+
 /// A method written down with the memory its pointer arguments name: `copies` gives, for each,
 /// the argument's place and the bytes behind it (none for a null pointer).
 ///
@@ -374,6 +417,7 @@ static TABLE: Table = Table(table());
 
 const fn table() -> [*const c_void; SLOTS] {
     type L = ID3D12GraphicsCommandList_Vtbl;
+    type Two = unsafe extern "system" fn(*mut Proxy, u64, u64) -> u64;
     let mut t = [std::ptr::null::<c_void>(); SLOTS];
     macro_rules! forwarded {
         ($($n:literal)*) => { $( t[$n] = forward::<$n> as Call11Of as *const c_void; )* };
@@ -389,6 +433,10 @@ const fn table() -> [*const c_void; SLOTS] {
     macro_rules! plainly {
         ($($method:ident $n:literal)*) => { $( t[offset_of!(L, $method) / 8] = plain::<{ offset_of!(L, $method) / 8 }, $n> as PlainOf as *const c_void; )* };
     }
+    const CLOSE: usize = offset_of!(L, Close) / 8;
+    const RESET: usize = offset_of!(L, Reset) / 8;
+    t[CLOSE] = opened_or_closed::<CLOSE, 0> as Two as *const c_void;
+    t[RESET] = opened_or_closed::<RESET, 2> as Two as *const c_void;
     plainly!(DrawInstanced 4 DrawIndexedInstanced 5 Dispatch 3 CopyBufferRegion 5 CopyResource 2 IASetPrimitiveTopology 1
         OMSetStencilRef 1 SetPipelineState 1 SetComputeRootSignature 1 SetGraphicsRootSignature 1 SetComputeRootDescriptorTable 2
         SetGraphicsRootDescriptorTable 2 SetComputeRoot32BitConstant 3 SetGraphicsRoot32BitConstant 3
@@ -397,7 +445,6 @@ const fn table() -> [*const c_void; SLOTS] {
         BeginQuery 3 EndQuery 3 ResolveQueryData 6 EndEvent 0 ExecuteIndirect 6);
     const MESH: usize = offset_of!(ID3D12GraphicsCommandList6_Vtbl, DispatchMesh) / 8;
     t[MESH] = plain::<MESH, 3> as PlainOf as *const c_void;
-    type Two = unsafe extern "system" fn(*mut Proxy, u64, u64) -> u64;
     type One = unsafe extern "system" fn(*mut Proxy, u64) -> u64;
     type Three = unsafe extern "system" fn(*mut Proxy, u64, u64, u64) -> u64;
     type Four = unsafe extern "system" fn(*mut Proxy, u64, u64, u64, u64) -> u64;
@@ -421,10 +468,15 @@ const fn table() -> [*const c_void; SLOTS] {
 type Call11Of = unsafe extern "system" fn(*mut Proxy, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
 type PlainOf = unsafe extern "system" fn(*mut Proxy, u64, u64, u64, u64, u64, u64) -> u64;
 
+/// The looks a relay's thread takes for a call before it sleeps.
+const IDLE_SPINS: u32 = 3000;
+
 /// The ring's words (1 MiB).
 const WORDS: u64 = 1 << 17;
 /// A record that only fills the ring to its end.
 const FILL: u64 = 0xFFFF;
+/// A record that is no call on a list: a function of the layer's and three words for it ([`job`]).
+const JOB: u64 = 0x7FFF;
 
 /// A ring of calls and the thread that makes them.
 struct Relay {
@@ -434,8 +486,10 @@ struct Relay {
     writing: AtomicU64,
     /// The words whose calls are made.
     made: Padded,
-    /// A marked thread writes to it: its thread looks for calls without sleeping.
+    /// A marked thread writes to it (one at a time).
     busy: AtomicBool,
+    /// Its thread sleeps: it found nothing to do for a while, and is woken for the next call.
+    asleep: AtomicBool,
     thread: OnceLock<std::thread::Thread>,
     /// The proxies whose calls it has.
     lists: Mutex<Vec<usize>>,
@@ -455,11 +509,14 @@ thread_local! {
     static MINE: Cell<*const Relay> = const { Cell::new(std::ptr::null()) };
 }
 
-/// The relays there are: one for each task marked in a frame.
+/// The relays there are: the longest task's and the render thread's. (Three more for the other
+/// long tasks gave nothing at the house's heavy view, where every processor is busy: +0.19
+/// +-0.29 ms a frame, word against word.)
 const RELAYS: usize = 2;
 
+static ALL: [OnceLock<Option<&'static Relay>>; RELAYS] = [const { OnceLock::new() }; RELAYS];
+
 fn relay(k: usize) -> Option<&'static Relay> {
-    static ALL: [OnceLock<Option<&'static Relay>>; RELAYS] = [const { OnceLock::new() }; RELAYS];
     *ALL.get(k)?.get_or_init(|| {
         let relay: &'static Relay = Box::leak(Box::new(Relay {
             ring: (0..WORDS).map(|_| UnsafeCell::new(0)).collect(),
@@ -467,6 +524,7 @@ fn relay(k: usize) -> Option<&'static Relay> {
             writing: AtomicU64::new(0),
             made: Padded(AtomicU64::new(0)),
             busy: AtomicBool::new(false),
+            asleep: AtomicBool::new(false),
             thread: OnceLock::new(),
             lists: Mutex::new(Vec::new()),
         }));
@@ -515,7 +573,16 @@ impl Relay {
 
     /// The record begun is the reader's.
     fn end(&self) {
-        self.written.0.store(self.writing.load(Ordering::Relaxed), Ordering::Release);
+        self.written.0.store(self.writing.load(Ordering::Relaxed), Ordering::SeqCst);
+        if self.asleep.load(Ordering::SeqCst) {
+            self.wake();
+        }
+    }
+
+    fn wake(&self) {
+        if let Some(thread) = self.thread.get() {
+            thread.unpark();
+        }
     }
 
     /// Writes a call down with the memory its pointer arguments name.
@@ -542,7 +609,10 @@ impl Relay {
 
     /// Waits until every call written is made.
     fn drain(&self) {
-        let written = self.written.0.load(Ordering::Acquire);
+        let written = self.written.0.load(Ordering::SeqCst);
+        if self.made.0.load(Ordering::Acquire) < written && self.asleep.load(Ordering::SeqCst) {
+            self.wake();
+        }
         while self.made.0.load(Ordering::Acquire) < written {
             std::hint::spin_loop();
         }
@@ -559,27 +629,45 @@ impl Relay {
         // threads that run the title's tasks).
         unsafe { SetThreadPriority(GetCurrentThread(), 15) };
         let mut at = 0u64;
+        let mut idle = 0u32;
         loop {
             let written = self.written.0.load(Ordering::Acquire);
             if at == written {
-                if self.busy.load(Ordering::Acquire) {
+                // It looks for calls without sleeping for a while (some 50 microseconds), then
+                // sleeps until the next one is written.
+                idle += 1;
+                if idle < IDLE_SPINS {
                     std::hint::spin_loop();
-                } else {
+                    continue;
+                }
+                self.asleep.store(true, Ordering::SeqCst);
+                if self.written.0.load(Ordering::SeqCst) == at {
                     std::thread::park();
                 }
+                self.asleep.store(false, Ordering::SeqCst);
+                idle = 0;
                 continue;
             }
+            idle = 0;
             // SAFETY: a record the writer finished: its method's arguments as its caller gave
             // them, the memory they name copied beside them.
             unsafe {
                 let head = self.word(at).read();
                 let (slot, n, words) = (head & 0xFFFF, (head >> 16 & 0xFFFF) as usize, head >> 32);
-                if slot != FILL {
+                if slot == JOB {
+                    let run: unsafe extern "system" fn(u64, u64, u64) = std::mem::transmute(self.word(at + 1).read());
+                    run(self.word(at + 2).read(), self.word(at + 3).read(), self.word(at + 4).read());
+                } else if slot != FILL {
                     let real = self.word(at + 1).read() as *mut c_void;
                     let mut a = [0u64; 7];
                     std::ptr::copy_nonoverlapping(self.word(at + 2).cast_const(), a.as_mut_ptr(), n.min(7));
-                    let call: Call7 = std::mem::transmute(method(real, slot as usize));
-                    call(real, a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+                    let checked = slot as usize & CHECKED != 0;
+                    let slot = slot as usize & !CHECKED;
+                    let call: Call7 = std::mem::transmute(method(real, slot));
+                    let result = call(real, a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+                    if checked && (result as i32) < 0 {
+                        tracing::error!(method = slot, result = format_args!("{:#x}", result as u32), "list relay: a list's Close or Reset failed");
+                    }
                 }
                 at += words;
             }
@@ -590,27 +678,24 @@ impl Relay {
 
 /// The calling thread begins (or ends) a task whose host calls relay `k` makes (0: the frame's
 /// longest). At its end the ring is emptied and the lists that joined it are plain again.
-pub fn task(k: usize, begins: bool) {
+pub fn task(k: usize, begins: bool) -> bool {
     if !on() || crate::ab::study("relay") == Some(false) && begins {
-        return;
+        return false;
     }
     if begins {
-        let Some(relay) = relay(k) else { return };
+        let Some(relay) = relay(k) else { return false };
         // One thread at a time writes to a relay: a second task marked for it while the first
         // runs (two of a kind at once, while the tasks' times are still being learned) goes
         // without.
         if !MINE.get().is_null() || relay.busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
-            return;
-        }
-        if let Some(thread) = relay.thread.get() {
-            thread.unpark();
+            return false;
         }
         MINE.set(relay);
-        return;
+        return true;
     }
     let mine = MINE.replace(std::ptr::null());
     if mine.is_null() {
-        return;
+        return false;
     }
     // SAFETY: a relay is a static; a proxy in its list is alive (it leaves the list at its end).
     unsafe {
@@ -620,6 +705,32 @@ pub fn task(k: usize, begins: bool) {
             let _ = (*(list as *const Proxy)).relay.compare_exchange(mine.cast_mut(), std::ptr::null_mut(), Ordering::AcqRel, Ordering::Acquire);
         }
         relay.busy.store(false, Ordering::Release);
+    }
+    true
+}
+
+/// `run(a, b, c)` by the thread beside the calling one, behind the calls it has written; false
+/// (and nothing done) where the calling thread has none.
+pub(crate) fn job(run: unsafe extern "system" fn(u64, u64, u64), a: u64, b: u64, c: u64) -> bool {
+    let mine = MINE.get();
+    if mine.is_null() {
+        return false;
+    }
+    // SAFETY: a relay is a static, and the calling thread the one marked for it.
+    unsafe {
+        let (args, _) = (*mine).begin(run as *mut c_void, JOB as usize, 3, 0);
+        args.write(a);
+        args.add(1).write(b);
+        args.add(2).write(c);
+        (*mine).end();
+    }
+    true
+}
+
+/// Everything written to every relay so far is done: for a reader of what their jobs leave.
+pub(crate) fn settle_all() {
+    for relay in ALL.iter().filter_map(|r| r.get().copied().flatten()) {
+        relay.drain();
     }
 }
 

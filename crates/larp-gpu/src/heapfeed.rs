@@ -703,6 +703,26 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
     out
 }
 
+/// [`written`] of a transient page, by the thread beside the caller where it has one
+/// (`crate::relay`: the render thread as it hands lists on, the longest task's thread): the
+/// page's bytes are final when it is announced and stay until the lists that read them have
+/// run, so they may be copied a moment later, and a send waits for the relays first. The
+/// copies were the render thread's own, between the last task's end and the frame's: half a
+/// millisecond at the house's light view, two and a half at its heavy one.
+pub fn written_behind(address: usize, len: usize, event: Event) {
+    unsafe extern "system" fn run(address: u64, len: u64, event: u64) {
+        written(address as usize, len as usize, if event == 0 { Event::TransientRelease } else { Event::TransientRetired });
+    }
+    let which = match event {
+        Event::TransientRelease => 0,
+        Event::TransientRetired => 1,
+        _ => return written(address, len, event),
+    };
+    if len < 4096 || crate::ab::study("pages") == Some(false) || !crate::relay::job(run, address as u64, len as u64, which) {
+        written(address, len, event);
+    }
+}
+
 /// These bytes of title memory, `[address, address + len)`, are final now
 /// (`event`: what the title's announcement was). Cut to the heap's range:
 /// their copy into the card buffer is queued, with the bytes as they are
@@ -1871,6 +1891,8 @@ fn take_queued_pieces<T>(
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    // (The announcements left to the relays' threads are made: [`written_behind`].)
+    crate::relay::settle_all();
     let (queued, buffer) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::SeqCst);
@@ -1895,6 +1917,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
+    crate::relay::settle_all();
     let (queued, buffer) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::SeqCst);

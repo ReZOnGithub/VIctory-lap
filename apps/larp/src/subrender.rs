@@ -437,7 +437,15 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     crate::phases::frame_begins(list);
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
-    original(list, b, c, d)
+    // The render thread's own host calls (the lists of barriers it makes as it hands the tasks'
+    // lists on: opened, written, closed) are made by a thread beside it, like the longest
+    // task's (`larp_gpu::relay`; study "handoff": by itself while the word is clear).
+    if larp_gpu::ab::study("handoff") != Some(false) {
+        larp_gpu::long_task(1, true);
+    }
+    let result = original(list, b, c, d);
+    larp_gpu::long_task(1, false);
+    result
 }
 
 /// The function of `reset` as it was.

@@ -91,8 +91,8 @@ pub fn heap_pass_later(later: bool) {
 /// The calling thread begins (or ends) one of the frame's long recording tasks, `k` in their
 /// order (0: the longest): its host calls are made by a thread beside it (`relay`).
 #[cfg(windows)]
-pub fn long_task(k: usize, begins: bool) {
-    relay::task(k, begins);
+pub fn long_task(k: usize, begins: bool) -> bool {
+    relay::task(k, begins)
 }
 #[cfg(windows)]
 mod relay;
