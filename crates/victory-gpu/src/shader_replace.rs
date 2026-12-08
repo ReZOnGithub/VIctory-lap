@@ -13,8 +13,10 @@
 //!
 //! The folder ([`folder`]) is `VICTORY_SHADER_REPLACE=<folder>` when that is
 //! set (`0`: none), else the first that exists of `shader-replace` in the
-//! executable's folder and `..\..\shader-replace` from it. Without one no
-//! program is replaced. It holds `<hash>.<stage>.dxil`: the 16 hex digits
+//! executable's folder, `..\..\shader-replace` from it, and the
+//! repository's folder (`Get-RayTracing-Shaders.cmd` makes it there: the
+//! files are larp's and this repository does not carry them,
+//! `docs/asset-policy.md`). Without one no program is replaced. It holds `<hash>.<stage>.dxil`: the 16 hex digits
 //! the layer prints for a program, and `vertex`, `pixel`, `compute` or
 //! `mesh`; beside a container, `<hash>.<stage>.views` declares the structure
 //! views the replacement traces with ray queries ([`View`]) and
@@ -289,8 +291,12 @@ fn folder() -> Result<PathBuf, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
     let at = exe.parent().unwrap_or(Path::new("."));
+    // (And in the repository's folder, where `Get-RayTracing-Shaders.cmd`
+    // makes them: the first folder above the executable with the root's
+    // mark.)
+    let root = at.ancestors().find(|d| d.join(".victory-root").is_file());
     let looked: Vec<PathBuf> =
-        [Some(at), at.parent().and_then(Path::parent)].into_iter().flatten().map(|d| d.join("shader-replace")).collect();
+        [Some(at), at.parent().and_then(Path::parent), root].into_iter().flatten().map(|d| d.join("shader-replace")).collect();
     looked.iter().find(|d| d.is_dir()).cloned().ok_or_else(|| {
         let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
         format!(

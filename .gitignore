@@ -14,6 +14,9 @@
 # Local configuration (contains paths to YOUR files)
 /victory.toml
 
+# Replacement shaders made by Get-RayTracing-Shaders.cmd (larp's; not ours to carry).
+/shader-replace/
+
 # Places people tend to drop data into. Keep data outside the repo instead.
 /game/
 /games/

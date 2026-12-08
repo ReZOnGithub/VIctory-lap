@@ -30,8 +30,14 @@ Built on:
 - Code from [ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy),
   [DoubleGhosty/cool_fox](https://github.com/DoubleGhosty/cool_fox),
   [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)
-  and [ZigZagBoi1/ScarlettPort](https://github.com/ZigZagBoi1/ScarlettPort)
+  [ZigZagBoi1/ScarlettPort](https://github.com/ZigZagBoi1/ScarlettPort)
+  and [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)
   (each named where it is used, in the source and the commit).
+- [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp): its shader
+  translator (`crates/larp-shader`, taken as it is), the way it builds
+  ray-tracing structures on the host, and its replacement shaders, which
+  `Get-RayTracing-Shaders.cmd` fetches from larp and compiles (they are not
+  in this repository).
 
 The earlier VIctory-lap tree (built on victory-fork) is on the branch
 `victory-lap-v1`.
