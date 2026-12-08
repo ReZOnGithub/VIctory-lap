@@ -7843,6 +7843,8 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::passes::watch(&list);
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
+            // (Behind a proxy: `crate::relay`.)
+            let (list, list7) = crate::relay::wrap(list, list7);
             Ok(HostList {
                 list,
                 list7,
@@ -10722,7 +10724,7 @@ impl Host {
             self.graphics_lists(&touch, 0);
         }
         let fence = crate::submitzones::host(|| {
-            self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.list.cast().ok()])
+            self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[crate::relay::real_list(&list.list)])
         });
         self.card_sent(crate::queues::GRAPHICS);
         let fence = match fence {
@@ -11069,7 +11071,7 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
-                lists.push(list.list.cast().ok());
+                lists.push(crate::relay::real_list(&list.list));
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
@@ -11587,7 +11589,7 @@ impl Host {
             while let Some(p) = node.as_ref() {
                 let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
                 let ours = p.pCommandList.as_ref().map(|l| l.as_raw());
-                let index = runs.iter().position(|r| Some(r.list.as_raw()) == ours);
+                let index = runs.iter().position(|r| Some(crate::relay::peek_raw(&r.list)) == ours);
                 progress.push(format!("{done}/{} {index:?}", p.BreadcrumbCount));
                 node = p.pNext;
             }
@@ -11613,7 +11615,7 @@ impl Host {
                         p.BreadcrumbCount, history[done as usize].0
                     ));
                     let list = p.pCommandList.as_ref().map(|l| l.as_raw());
-                    let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
+                    let run = runs.iter().find(|r| Some(crate::relay::peek_raw(&r.list)) == list);
                     // The k-th marker command is the k-th note.
                     let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
                         let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
@@ -14621,6 +14623,7 @@ impl Meter {
     fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
         if let Some(before) = self.presented.replace(now) {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            crate::ab::presented((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");

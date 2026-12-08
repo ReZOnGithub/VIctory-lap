@@ -18,6 +18,7 @@
 mod submitzones;
 pub mod framewaits;
 #[cfg(windows)]
+pub mod ab;
 mod spread;
 #[cfg(windows)]
 pub mod waketrace;
@@ -86,6 +87,15 @@ mod draw;
 pub fn heap_pass_later(later: bool) {
     draw::pass_later(later);
 }
+
+/// The calling thread begins (or ends) one of the frame's long recording tasks, `k` in their
+/// order (0: the longest): its host calls are made by a thread beside it (`relay`).
+#[cfg(windows)]
+pub fn long_task(k: usize, begins: bool) {
+    relay::task(k, begins);
+}
+#[cfg(windows)]
+mod relay;
 mod perf_flags;
 pub mod dxgi;
 pub mod fence;

@@ -61,6 +61,7 @@ fn on() -> bool {
 /// The runner begins a frame's phases on object `list`.
 pub fn frame_begins(list: usize) {
     LIST.store(list, Ordering::Release);
+    ranks_begin();
     // The runner works out the tasks' page budget from the title's configured page count, not
     // from the pool's own: with the pool given more pages ([`POOL_PAGES`]), the configured count
     // is made the pool's, before the runner reads it.
@@ -134,6 +135,22 @@ fn longest() -> u64 {
     best.0
 }
 
+/// `THREAD_PRIORITY_TIME_CRITICAL`: what a thread runs a phase at. The title's update threads run
+/// two steps above normal and its recording threads at normal, as on the console, where recording
+/// is short; here the update has ten milliseconds to spare each frame and the recording ends the
+/// frame (in one run, word against word: 1.20 +-0.10 ms a frame at 8,000 draws).
+const TASK_PRIORITY: i32 = 15;
+
+/// A study named by `LARP_STUDY`, and the word it compares by (`larp_gpu::ab`).
+fn study(name: &str) -> Option<bool> {
+    larp_gpu::ab::study(name)
+}
+
+fn long_us() -> i64 {
+    static LONG: OnceLock<i64> = OnceLock::new();
+    *LONG.get_or_init(|| std::env::var("LARP_STUDY_LONG_US").ok().and_then(|v| v.parse().ok()).unwrap_or(9_000))
+}
+
 /// A task that took this long last time has its thread's priority raised while it runs.
 const LIFT_US: u32 = 8_000;
 
@@ -154,12 +171,15 @@ extern "system" fn ran(phase: usize, from: usize) -> u64 {
     };
     // The longest tasks end the frame: their threads go ahead of the others while they run them.
     let lifted = from == FROM_TASK && ordered() && slot(key(function, kind), false).is_some_and(|s| TOOK[s].load(Ordering::Relaxed) >= LIFT_US);
-    let before = if lifted {
+    // Every phase's thread goes ahead of the title's update threads while it runs it (study
+    // "priority": only the long tasks' threads, and those two steps up, while the word is clear).
+    let lifted_to = if study("priority") == Some(false) { lifted.then_some(2) } else { ordered().then_some(TASK_PRIORITY) };
+    let before = if let Some(to) = lifted_to {
         // SAFETY: plain calls on the current thread's pseudo handle.
         unsafe {
             let thread = GetCurrentThread();
             let before = GetThreadPriority(thread);
-            SetThreadPriority(thread, 2);
+            SetThreadPriority(thread, to);
             before
         }
     } else {
@@ -170,14 +190,16 @@ extern "system" fn ran(phase: usize, from: usize) -> u64 {
     let longest_one = lifted && longest() == key(function, kind);
     if longest_one {
         larp_gpu::heap_pass_later(true);
+        larp_gpu::long_task(0, true);
     }
     let began = Instant::now();
     let result = original(phase);
     let us = began.elapsed().as_micros() as u64;
     if longest_one {
+        larp_gpu::long_task(0, false);
         larp_gpu::heap_pass_later(false);
     }
-    if lifted {
+    if lifted_to.is_some() {
         // SAFETY: as above.
         unsafe { SetThreadPriority(GetCurrentThread(), before) };
     }
@@ -265,7 +287,8 @@ fn took(key: u64, us: u32) {
 }
 
 /// In place of the lock call before a recording thread takes the ring's front: the lock, then
-/// the waiting task that took longest last time is put at the front.
+/// the waiting task with the least time to spare is put at the front (see where its weight is
+/// worked out), the others keeping their order.
 extern "system" fn pop_locked(lock: usize) -> u64 {
     let base = BASE.load(Ordering::Relaxed);
     // SAFETY: the function the call named, with its argument.
@@ -280,10 +303,18 @@ extern "system" fn pop_locked(lock: usize) -> u64 {
     // sends a thread back to wait.
     unsafe {
         let count = ((base + RING_COUNT) as *const i32).read();
+        let taken = if count >= 1 { TAKEN.fetch_add(1, Ordering::Relaxed) } else { 0 };
         if (2..=RING_LEN as i32).contains(&count) {
             let ring = (base + RING) as *mut usize;
             let front = (((base + RING_HEAD) as *const i32).read() as usize + 1) % RING_LEN;
             let (mut best, mut most) = (front, -1i64);
+            // (Study "slack": the long ones first and the rest in order while the word is clear.)
+            let slack = study("slack") != Some(false);
+            let span = i64::from(SPAN.load(Ordering::Relaxed));
+            // The tasks of [`long_us`] and more go ahead, longest first; the others keep the ring's
+            // order, so the render thread hands their lists on while the long ones still record
+            // (study "order": every task by its length while the word is clear, as it was).
+            let long_only = (study("order") != Some(false)).then(long_us);
             for i in 0..count as usize {
                 let at = (front + i) % RING_LEN;
                 let task = ring.add(at).read();
@@ -294,6 +325,7 @@ extern "system" fn pop_locked(lock: usize) -> u64 {
                 if phase == 0 {
                     continue;
                 }
+                let rank = rank(phase, taken + i as u32);
                 // A phase with a gate (its first word) waits at it before it runs, until another
                 // phase or the update has opened it (the gate's count then has its top bit set).
                 // One whose gate is shut is left where it is: taken ahead of the phase that opens
@@ -306,19 +338,82 @@ extern "system" fn pop_locked(lock: usize) -> u64 {
                 let function = ((phase + 8) as *const usize).read().wrapping_sub(base);
                 let kind = ((phase + 0x1c) as *const u32).read();
                 // One not yet timed goes before the timed ones: in its turn, as it would have.
-                let weight = slot(key(function, kind), false).map_or(i64::MAX - i as i64, |s| i64::from(TOOK[s].load(Ordering::Relaxed)));
+                let mut weight = slot(key(function, kind), false).map_or(i64::MAX - i as i64, |s| i64::from(TOOK[s].load(Ordering::Relaxed)));
+                // Study "order": only the tasks of LARP_STUDY_LONG_US and more go ahead; the others keep their turn.
+                if let Some(least) = long_only
+                    && weight < least
+                {
+                    weight = -1;
+                }
+                // The task with the least time to spare goes first: the render thread hands the
+                // lists on in the ring's order, and is taken to reach a task's list at its
+                // place's share of the span (the longest task's time). A long task late in that
+                // order starts at once; a short one early in it starts early too, so its list is
+                // handed on while the long ones record; a middling one late in it no longer
+                // starts last (8 ms begun at 16.5 ms of a frame at the heavy view). In one run,
+                // word against word: 0.67 +-0.17 ms a frame at 7,700 draws, nothing at 5,700.
+                if slack {
+                    let took = if weight > i64::MAX / 2 { 0 } else { slot(key(function, kind), false).map_or(0, |s| i64::from(TOOK[s].load(Ordering::Relaxed))) };
+                    let total = i64::from(TASKS.load(Ordering::Relaxed).max(rank + 1));
+                    weight = i64::MAX / 2 - (span * (i64::from(rank) + 1) / total - took);
+                }
                 if weight > most {
                     (best, most) = (at, weight);
                 }
             }
             if best != front && most >= 0 {
-                let (a, b) = (ring.add(front).read(), ring.add(best).read());
-                ring.add(front).write(b);
-                ring.add(best).write(a);
+                if long_only.is_some() || slack {
+                    // The others keep their order: each moves back one place.
+                    let ahead = ring.add(best).read();
+                    let mut at = best;
+                    while at != front {
+                        let before = (at + RING_LEN - 1) % RING_LEN;
+                        ring.add(at).write(ring.add(before).read());
+                        at = before;
+                    }
+                    ring.add(front).write(ahead);
+                } else {
+                    let (a, b) = (ring.add(front).read(), ring.add(best).read());
+                    ring.add(front).write(b);
+                    ring.add(best).write(a);
+                }
             }
         }
     }
     result
+}
+
+/// This frame: the tasks taken so far; the tasks of the frame before; the longest task's time.
+static TAKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static TASKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static SPAN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The place each phase had among the frame's tasks when it was first seen in the ring.
+static RANKS: [(AtomicUsize, std::sync::atomic::AtomicU32); 256] = [const { (AtomicUsize::new(0), std::sync::atomic::AtomicU32::new(0)) }; 256];
+
+/// The place of `phase` among the frame's tasks: `guess` at its first sight (under the ring's lock).
+fn rank(phase: usize, guess: u32) -> u32 {
+    let mut at = (phase >> 4) & 255;
+    for _ in 0..24 {
+        let (key, place) = &RANKS[at];
+        match key.load(Ordering::Relaxed) {
+            p if p == phase => return place.load(Ordering::Relaxed),
+            0 => {
+                place.store(guess, Ordering::Relaxed);
+                key.store(phase, Ordering::Relaxed);
+                return guess;
+            }
+            _ => at = (at + 1) & 255,
+        }
+    }
+    guess
+}
+
+fn ranks_begin() {
+    TASKS.store(TAKEN.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+    SPAN.store((0..SLOTS).map(|at| TOOK[at].load(Ordering::Relaxed)).max().unwrap_or(0), Ordering::Relaxed);
+    for (key, _) in &RANKS {
+        key.store(0, Ordering::Relaxed);
+    }
 }
 
 fn ordered() -> bool {

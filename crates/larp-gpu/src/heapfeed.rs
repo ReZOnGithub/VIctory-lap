@@ -193,8 +193,12 @@ pub(crate) struct Queued {
     pub(crate) at: u64,
     pub(crate) len: u64,
     /// Number of [`Staging`] arena cuts coalesced into this copy, so
-    /// [`Staging::taken`] decrements `waiting` once per cut.
+    /// [`Staging::taken`] decrements `waiting` once per cut (none for a copy
+    /// out of a thread's chunk, which is one cut for all its copies:
+    /// [`local`]).
     pieces: u32,
+    /// Its place among all the copies queued, by whichever way ([`local::SEQ`]).
+    seq: u64,
 }
 
 /// The card buffer and what it is of.
@@ -448,7 +452,8 @@ impl Feed {
             return;
         }
         let was_empty = self.queued.is_empty();
-        self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1 });
+        let seq = local::SEQ.fetch_add(1, Ordering::AcqRel);
+        self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1, seq });
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
@@ -722,6 +727,10 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    // By the thread's own chunk and queue, with no lock shared with the other threads ([`local`]).
+    if local::announce(address, len, event) {
+        return;
+    }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -732,7 +741,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     let defer = copies_later();
     loop {
         let mut feed = feed();
-        let held = std::time::Instant::now();
+        let held = crate::cardzones::times().then(std::time::Instant::now);
         let Some(heap) = &feed.heap else {
             drop(feed);
             drop(made);
@@ -780,7 +789,9 @@ pub fn written(address: usize, len: usize, event: Event) {
         }
         drop(feed);
         later.run();
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        if let Some(held) = held {
+            count(HELD_US, held.elapsed().as_micros() as u64);
+        }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -821,7 +832,9 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    let mut feed = feed();
+    feed.cards_own = joined;
+    local::CARDS_VERSION.fetch_add(1, Ordering::AcqRel);
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -1860,11 +1873,12 @@ fn take_queued_pieces<T>(
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let (queued, buffer) = {
         let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        if feed.queued.is_empty() {
+        QUEUED.store(false, Ordering::SeqCst);
+        let mut queued = std::mem::take(&mut feed.queued);
+        local::drain(&mut feed.staging, number, &mut queued);
+        if queued.is_empty() {
             return None;
         }
-        let queued = std::mem::take(&mut feed.queued);
         settle();
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
         let heap = feed.heap.as_ref()?;
@@ -1883,11 +1897,12 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
     let (queued, buffer) = {
         let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        if feed.queued.is_empty() {
+        QUEUED.store(false, Ordering::SeqCst);
+        let mut queued = std::mem::take(&mut feed.queued);
+        local::drain(&mut feed.staging, number, &mut queued);
+        if queued.is_empty() {
             return;
         }
-        let queued = std::mem::take(&mut feed.queued);
         settle();
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
         let Some(heap) = &feed.heap else { return };
@@ -1915,6 +1930,305 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     for q in queued {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
+        }
+    }
+}
+
+/// Announcements by the thread's own upload memory and queue.
+///
+/// Every thread of the title that writes the graphics heap announces its bytes, some nine thousand
+/// times a frame from a dozen threads at once, and each announcement took the feed's one lock to cut
+/// its piece and queue its copy: in a profile at 36 ms a frame the update's threads spent 12 ms a
+/// frame in announcements, 2 of them copying and the rest at the lock. That bought no frame time
+/// while the frame waited for one long task; with the tasks taken longest first the frame is as
+/// long as the processors' work, and it does.
+///
+/// A thread has a chunk of upload memory of its own ([`CHUNK`] bytes, one piece cut from the feed's
+/// arenas under the feed's lock, once per chunk), cuts its pieces from it, copies the bytes, and
+/// queues the copy on a queue of its own under that queue's lock, which only a send shares. A
+/// queued copy has its bytes already, and a number ([`SEQ`]) taken with its place in the queue: a
+/// send takes, from every queue, the copies numbered before it began, and puts them and the feed's
+/// own in that order. So copies still go to the card in the order they were queued, whatever
+/// threads queued them; what is given up is that the bytes were taken in that same order too (two
+/// threads announcing the same bytes at once, which on the console the card could read half
+/// written).
+///
+/// A chunk is one piece to the arenas: it is given back ([`Staging::taken`]) when a send has taken
+/// the last copy out of it and its thread has left it for the next, or has cut nothing from it
+/// for [`IDLE_SENDS`] sends (a thread that announces little would hold its arena for good):
+/// under the feed's lock and the queue's in every place. `LARP_FEED_LOCAL=0`: every announcement
+/// under the feed's lock, as before.
+mod local {
+    use super::{Event, QUEUED, Queued, RANGE, REFUSED, count, feed, no_upload_memory, outside, take};
+    use crate::staging::{Made, Piece, Staging};
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+    /// The bytes of a thread's chunk.
+    const CHUNK: u64 = 1 << 20;
+    /// An announcement of more than this goes the feed's way.
+    const MOST: usize = (CHUNK / 4) as usize;
+    /// A chunk nothing was cut from for this many sends, with none of its copies waiting, is given back.
+    const IDLE_SENDS: u64 = 256;
+
+    /// The next copy's number.
+    pub(super) static SEQ: AtomicU64 = AtomicU64::new(1);
+    /// Counts the changes of the card's own ranges (`super::cards_own`), under the feed's lock.
+    pub(super) static CARDS_VERSION: AtomicU64 = AtomicU64::new(1);
+    /// Counts the sends ([`drain`]).
+    static SENDS: AtomicU64 = AtomicU64::new(0);
+
+    fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("LARP_FEED_LOCAL").is_none_or(|v| v != "0"))
+    }
+
+    /// A thread's chunk, under its queue's lock.
+    struct Chunk {
+        buffer: ID3D12Resource,
+        arena: Option<usize>,
+        /// Where it begins in its buffer, its mapping there, and the bytes cut from it.
+        base: u64,
+        data: usize,
+        used: u64,
+        /// Its copies queued and not yet taken by a send, and its pieces cut whose copies are not
+        /// queued yet (their bytes are being copied).
+        left: u32,
+        cutting: u32,
+        /// The highest submission that took a copy of it, and the send count at its last cut.
+        sent_in: u64,
+        cut_at: u64,
+    }
+
+    struct Entry {
+        seq: u64,
+        offset: u64,
+        at: u64,
+        len: u64,
+        /// The chunk it was cut from, by its number among the thread's.
+        chunk: u64,
+        buffer: ID3D12Resource,
+        arena: Option<usize>,
+    }
+
+    #[derive(Default)]
+    struct Queue {
+        entries: Vec<Entry>,
+        /// The thread's chunk now and its number, and chunks it has left that still have copies
+        /// waiting (number, arena, copies left, the highest submission that took one).
+        chunk: Option<Chunk>,
+        number: u64,
+        left_behind: Vec<(u64, Option<usize>, u32, u64)>,
+    }
+
+    struct Shared {
+        queue: Mutex<Queue>,
+    }
+
+    // SAFETY: the chunk's mapping is written only by its thread, in pieces it has cut under the
+    // queue's lock; D3D12 objects are free-threaded.
+    unsafe impl Send for Queue {}
+
+    /// Every thread's queue.
+    static ALL: Mutex<Vec<Arc<Shared>>> = Mutex::new(Vec::new());
+
+    struct Mine {
+        shared: Arc<Shared>,
+        /// The card's own ranges as of the version beside them.
+        cards: (u64, Vec<(usize, usize)>),
+    }
+
+    thread_local! {
+        static MINE: RefCell<Option<Mine>> = const { RefCell::new(None) };
+    }
+
+    fn lock(shared: &Shared) -> std::sync::MutexGuard<'_, Queue> {
+        shared.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A new chunk for the thread whose queue `shared` is, its old one left. False: no upload memory.
+    fn next_chunk(shared: &Shared) -> bool {
+        let mut made: Option<Made> = None;
+        loop {
+            let mut feed = feed();
+            let mut queue = lock(shared);
+            if let Some(old) = queue.chunk.take() {
+                if old.left == 0 && old.cutting == 0 {
+                    feed.staging.taken(old.arena, old.sent_in);
+                } else {
+                    let number = queue.number;
+                    queue.left_behind.push((number, old.arena, old.left + old.cutting, old.sent_in));
+                }
+            }
+            match feed.staging.cut_from(CHUNK, &mut made) {
+                Ok(Piece { buffer, offset, data, arena }) => {
+                    queue.number += 1;
+                    queue.chunk = Some(Chunk {
+                        buffer,
+                        arena,
+                        base: offset,
+                        data: data as usize,
+                        used: 0,
+                        left: 0,
+                        cutting: 0,
+                        sent_in: 0,
+                        cut_at: SENDS.load(Ordering::Relaxed),
+                    });
+                    drop(queue);
+                    drop(feed);
+                    drop(made);
+                    return true;
+                }
+                Err(want) => {
+                    drop(queue);
+                    drop(feed);
+                    drop(made.take());
+                    match want.make() {
+                        Some(m) => made = Some(m),
+                        None => return false,
+                    }
+                }
+            }
+        }
+    }
+
+    /// The announcement of `[address, address + len)` as `super::written` makes it, by this
+    /// thread's chunk and queue. False: not made here (the caller goes the feed's way).
+    pub(super) fn announce(address: usize, len: usize, event: Event) -> bool {
+        // Study "feedlocal": by the feed's lock while the word is clear.
+        if !on() || len > MOST || crate::ab::study("feedlocal") == Some(false) {
+            return false;
+        }
+        // With the check, the feed keeps a model of the bytes it queued, under its lock.
+        #[cfg(feature = "diagnostics")]
+        if super::check_on() {
+            return false;
+        }
+        let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+        if stop == 0 {
+            return false;
+        }
+        let (from, to) = (address.max(start), address.saturating_add(len).min(stop));
+        if from >= to {
+            return true;
+        }
+        MINE.with_borrow_mut(|mine| {
+            let mine = mine.get_or_insert_with(|| {
+                let shared = Arc::new(Shared { queue: Mutex::new(Queue::default()) });
+                ALL.lock().unwrap_or_else(|e| e.into_inner()).push(shared.clone());
+                Mine { shared, cards: (0, Vec::new()) }
+            });
+            if mine.cards.0 != CARDS_VERSION.load(Ordering::Acquire) {
+                let feed = feed();
+                mine.cards = (CARDS_VERSION.load(Ordering::Acquire), feed.cards_own.clone());
+            }
+            let mut kept = 0;
+            let pieces = outside(from, to, &mine.cards.1);
+            for (a, b) in pieces {
+                let n = (b - a) as u64;
+                let piece = n.max(1).next_multiple_of(16);
+                // The piece: cut under the queue's lock.
+                let cut = loop {
+                    {
+                        let mut queue = lock(&mine.shared);
+                        let number = queue.number;
+                        if let Some(chunk) = queue.chunk.as_mut().filter(|c| c.used + piece <= CHUNK) {
+                            let at = chunk.used;
+                            chunk.used += piece;
+                            chunk.cutting += 1;
+                            chunk.cut_at = SENDS.load(Ordering::Relaxed);
+                            break Some((chunk.data + at as usize, chunk.base + at, number, chunk.buffer.clone(), chunk.arena));
+                        }
+                    }
+                    if !next_chunk(&mine.shared) {
+                        break None;
+                    }
+                };
+                let Some((dst, offset, number, buffer, arena)) = cut else {
+                    no_upload_memory();
+                    return;
+                };
+                // The bytes first: a queued copy has them.
+                take(a, dst as *mut u8, b - a);
+                let at = (a - start) as u64;
+                {
+                    let mut queue = lock(&mine.shared);
+                    // The chunk the piece was cut from: the thread's own still (only it leaves it).
+                    if let Some(chunk) = queue.chunk.as_mut() {
+                        chunk.cutting -= 1;
+                    }
+                    let merged = match queue.entries.last_mut() {
+                        Some(prev) if prev.chunk == number && prev.offset + prev.len == offset && prev.at + prev.len == at => {
+                            prev.len += n;
+                            true
+                        }
+                        _ => false,
+                    };
+                    if !merged {
+                        let seq = SEQ.fetch_add(1, Ordering::AcqRel);
+                        if let Some(chunk) = queue.chunk.as_mut() {
+                            chunk.left += 1;
+                        }
+                        queue.entries.push(Entry { seq, offset, at, len: n, chunk: number, buffer, arena });
+                    }
+                }
+                // After the copy is on the queue: a send that clears the word then finds the copy.
+                if !QUEUED.load(Ordering::SeqCst) {
+                    QUEUED.store(true, Ordering::SeqCst);
+                }
+                kept += b - a;
+                count(2 * event as usize, 1);
+                count(2 * event as usize + 1, n);
+            }
+            if kept < to - from {
+                count(REFUSED, 1);
+                count(REFUSED + 1, (to - from - kept) as u64);
+            }
+        });
+        true
+    }
+
+    /// For submission `number`, under the feed's lock (`staging` is the feed's): every thread's
+    /// copies numbered before now go behind `queued`, and all of it is put in the copies' order.
+    pub(super) fn drain(staging: &mut Staging, number: u64, queued: &mut Vec<Queued>) {
+        let before = SEQ.load(Ordering::Acquire);
+        let sends = SENDS.fetch_add(1, Ordering::Relaxed) + 1;
+        let was = queued.len();
+        let all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+        for shared in all.iter() {
+            let mut queue = lock(shared);
+            let n = queue.entries.partition_point(|e| e.seq < before);
+            let taken: Vec<Entry> = queue.entries.drain(..n).collect();
+            let current = queue.number;
+            for e in taken {
+                if e.chunk == current {
+                    if let Some(chunk) = queue.chunk.as_mut() {
+                        chunk.left -= 1;
+                        chunk.sent_in = chunk.sent_in.max(number);
+                    }
+                } else if let Some(i) = queue.left_behind.iter().position(|l| l.0 == e.chunk) {
+                    let l = &mut queue.left_behind[i];
+                    l.2 -= 1;
+                    l.3 = l.3.max(number);
+                    if l.2 == 0 {
+                        staging.taken(l.1, l.3);
+                        queue.left_behind.swap_remove(i);
+                    }
+                }
+                queued.push(Queued { buffer: e.buffer, offset: e.offset, arena: e.arena, at: e.at, len: e.len, pieces: 0, seq: e.seq });
+            }
+            // A chunk its thread has not cut from for a while, with nothing of it waiting or being
+            // copied, goes back to the arenas: the thread takes a new one when it next announces.
+            if queue.chunk.as_ref().is_some_and(|c| c.left == 0 && c.cutting == 0 && c.used > 0 && sends.saturating_sub(c.cut_at) >= IDLE_SENDS)
+                && let Some(old) = queue.chunk.take()
+            {
+                staging.taken(old.arena, old.sent_in.max(number));
+            }
+        }
+        if queued.len() > was {
+            queued.sort_by_key(|q| q.seq);
         }
     }
 }

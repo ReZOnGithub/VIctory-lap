@@ -2715,7 +2715,12 @@ impl Sampler {
                         .join(" > "),
                 );
             }
-            let least = (FOLD_LEAST * r.wall as f64) as u64;
+            // `LARP_PROFILE_FOLD_ALL=1`: every stack in the .folded file, however rare.
+            let least = if std::env::var_os("LARP_PROFILE_FOLD_ALL").is_some_and(|v| v == "1") {
+                0
+            } else {
+                (FOLD_LEAST * r.wall as f64) as u64
+            };
             let mut rest = 0;
             for &(stack, us) in &stacks {
                 if us >= least {

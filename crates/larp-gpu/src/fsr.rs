@@ -31,7 +31,6 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::core::Interface;
 
 use crate::ffx::{self, Header};
 use crate::object::This;
@@ -433,7 +432,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         if missing.is_empty() {
             let mut d = title;
             d.header.next = std::ptr::null_mut();
-            d.command_list = list.list.as_raw();
+            d.command_list = crate::relay::real_raw(&list.list);
             for (i, resource) in d.resources.iter_mut().enumerate() {
                 let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
                 *resource = match host[i] {
