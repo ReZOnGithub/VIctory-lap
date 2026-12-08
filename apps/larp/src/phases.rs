@@ -122,6 +122,18 @@ unsafe extern "system" {
     fn SetThreadPriority(thread: isize, priority: i32) -> i32;
 }
 
+/// The key of the task that took longest last time.
+fn longest() -> u64 {
+    let mut best = (0, 0);
+    for at in 0..SLOTS {
+        let us = TOOK[at].load(Ordering::Relaxed);
+        if us > best.1 {
+            best = (KEYS[at].load(Ordering::Relaxed), us);
+        }
+    }
+    best.0
+}
+
 /// A task that took this long last time has its thread's priority raised while it runs.
 const LIFT_US: u32 = 8_000;
 
@@ -153,13 +165,23 @@ extern "system" fn ran(phase: usize, from: usize) -> u64 {
     } else {
         0
     };
+
+    // The frame's longest task leaves the heap buffer views pass to another thread's bind.
+    let longest_one = lifted && longest() == key(function, kind);
+    if longest_one {
+        larp_gpu::heap_pass_later(true);
+    }
     let began = Instant::now();
     let result = original(phase);
     let us = began.elapsed().as_micros() as u64;
+    if longest_one {
+        larp_gpu::heap_pass_later(false);
+    }
     if lifted {
         // SAFETY: as above.
         unsafe { SetThreadPriority(GetCurrentThread(), before) };
     }
+
     if from == FROM_TASK {
         took(key(function, kind), us as u32);
     }

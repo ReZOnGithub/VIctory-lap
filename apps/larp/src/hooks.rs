@@ -1337,12 +1337,48 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 /// holding it.
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// A lock for the blocks that share an index's low bits: one thread rewrites a block's table in a
+/// frame, and the others that bind that block wait for it. (One lock for every block until the
+/// recording threads' tasks were started together: the thread of the longest task, which binds
+/// many blocks, then stood behind the first binds of blocks it never binds, a twelfth of its time
+/// in one profile.)
+#[repr(align(64))]
+struct BlockLock(std::sync::Mutex<()>);
+const GLOBAL_TABLE_LOCKS: usize = 64;
+static GLOBAL_TABLE_LOCK: [BlockLock; GLOBAL_TABLE_LOCKS] = [const { BlockLock(std::sync::Mutex::new(())) }; GLOBAL_TABLE_LOCKS];
 static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 thread_local! {
-    /// This thread is inside a bind that holds the lock (a block's setter
-    /// may bind another block).
-    static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The locks this thread holds, a bit each (a block's setter may bind another block, which
+    /// takes that block's lock as well unless it is one of these).
+    static GLOBAL_TABLE_INSIDE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The lock of a block, spun for before the thread parks: it is held some 0.2 ms a frame in
+/// all, and a thread that parks waits for a wake as well. `nested`: the thread holds another
+/// block's lock; it then gives up after the spins (two threads each in a setter that binds the
+/// other's block would wait for each other for good), and binds without.
+fn global_table_lock(at: usize, nested: bool) -> Option<std::sync::MutexGuard<'static, ()>> {
+    let lock = &GLOBAL_TABLE_LOCK[at].0;
+    for round in 0..400u32 {
+        match lock.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if round == 0 {
+                    GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                }
+                for _ in 0..(8u32 << round.min(4)) {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+    }
+    if nested {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!("global tables: a block bound inside another block's bind stayed locked by another thread; bound without its lock (said once)"));
+        return None;
+    }
+    Some(lock.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// In place of `desc_global_table_bind_gfx_q(context, block)` and
@@ -1369,50 +1405,18 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
         // SAFETY: the title's array of a byte per block, in its image.
         && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+    let at = index % GLOBAL_TABLE_LOCKS;
+    let inside = GLOBAL_TABLE_INSIDE.get();
+    if written || inside & 1 << at != 0 {
         return original(context, block);
     }
-    let held = match GLOBAL_TABLE_LOCK.try_lock() {
-        Ok(held) => held,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
-            if waited.is_power_of_two() {
-                tracing::debug!(
-                    "global tables: a frame's first bind found another thread in one {waited} times so far, of {} \
-                     first binds",
-                    GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
-                );
-            }
-            // Held some 0.2 ms a frame in all, by every recording thread at its first binds of
-            // the frame: a thread that parks for it waits for a wake as well, and with the
-            // tasks started together they queued for it (a tenth of the longest task's time
-            // in one profile). Spun for first.
-            let mut held = None;
-            for round in 0..400u32 {
-                match GLOBAL_TABLE_LOCK.try_lock() {
-                    Ok(guard) => {
-                        held = Some(guard);
-                        break;
-                    }
-                    Err(std::sync::TryLockError::Poisoned(e)) => {
-                        held = Some(e.into_inner());
-                        break;
-                    }
-                    Err(std::sync::TryLockError::WouldBlock) => {
-                        for _ in 0..(8u32 << round.min(4)) {
-                            std::hint::spin_loop();
-                        }
-                    }
-                }
-            }
-            held.unwrap_or_else(|| GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
-        }
-    };
+    let held = global_table_lock(at, inside != 0);
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    GLOBAL_TABLE_INSIDE.set(true);
+    if held.is_some() {
+        GLOBAL_TABLE_INSIDE.set(inside | 1 << at);
+    }
     let result = original(context, block);
-    GLOBAL_TABLE_INSIDE.set(false);
+    GLOBAL_TABLE_INSIDE.set(inside);
     drop(held);
     result
 }

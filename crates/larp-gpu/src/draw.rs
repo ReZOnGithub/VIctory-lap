@@ -3793,6 +3793,14 @@ impl State {
         // of one frame is seen a frame late.
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         let frame = crate::frame::current();
+        // The pass falls to the frame's first bind of such a stage, and takes five to seven
+        // milliseconds. A thread that records the frame's longest task leaves it to another
+        // thread's bind (`crate::heap_pass_later`): that task ends the frame, and with the pass in
+        // it took half as long again (12.6 ms without, 18 to 20 with). If no other thread binds
+        // such a stage this frame, the pass is a frame late, as its changes between lists are.
+        if PASS_LATER.get() && FRAME.load(Ordering::Relaxed) != frame {
+            return Some(gpu);
+        }
         if FRAME.swap(frame, Ordering::Relaxed) == frame {
             return Some(gpu);
         }
@@ -7996,4 +8004,14 @@ mod hud_scissors_reuse_tests {
         assert!(output.is_empty());
         assert_eq!(output.capacity(), capacity);
     }
+}
+
+thread_local! {
+    /// This thread leaves the heap buffer views pass to another ([`State::heap_buffers`]).
+    static PASS_LATER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the calling thread leaves the frame's heap buffer views pass to another thread's bind.
+pub(crate) fn pass_later(later: bool) {
+    PASS_LATER.set(later);
 }

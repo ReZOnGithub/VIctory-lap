@@ -77,6 +77,13 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
+
+/// The calling thread leaves the frame's heap buffer views pass to another thread's bind (the
+/// thread that records the frame's longest task, while it does: `apps/larp` `phases`).
+#[cfg(windows)]
+pub fn heap_pass_later(later: bool) {
+    draw::pass_later(later);
+}
 mod perf_flags;
 pub mod dxgi;
 pub mod fence;
