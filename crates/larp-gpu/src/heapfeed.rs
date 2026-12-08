@@ -299,23 +299,30 @@ fn copies_later() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_FEED_COPY_LATER").is_none_or(|v| v != "0"))
 }
 
-/// Announcements whose bytes are being copied with the lock let go ([`Later`]).
-static IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
+/// Announcements whose bytes are being copied with the lock let go ([`Later`]), by whether the
+/// count of sends so far ([`SENDS`]) was even or odd when they were queued.
+static IN_FLIGHT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// How many times the queue has been taken for a send; changed under the feed's lock.
+static SENDS: AtomicU64 = AtomicU64::new(0);
 
 /// The copies of one announcement's bytes into the upload memory cut for them, made by the announcing
 /// thread once it has let the feed's lock go: the copy was the longest thing done under the lock, and
 /// every thread of the title that writes the heap stood behind it.
 ///
 /// The pieces are cut and their copies queued under the lock, in the order of the announcements, and
-/// the announcement is counted in flight ([`IN_FLIGHT`]) before the lock is let go; a send takes the
-/// queue under the lock and waits there until none is in flight ([`settle`]), so no queued copy goes
-/// to the card with its bytes not yet in upload memory, and none begins meanwhile. What this gives
+/// the announcement is counted in flight ([`IN_FLIGHT`]) before the lock is let go, under the turn of
+/// the send that will take its copies; a send takes the queue under the lock, ends that turn there,
+/// and with the lock let go waits until none of its turn is in flight ([`settle`]), so no queued copy
+/// goes to the card with its bytes not yet in upload memory. (Sends come one at a time, under the
+/// host's submission lock, so two turns are all there are at once.) What this gives
 /// up: with the copy under the lock, two announcements of the same bytes held them as they were at
 /// each one's turn; now the earlier one's copy may read bytes the title has begun to write again.
 /// The later announcement's copy is behind it in the queue either way.
 struct Later {
     n: usize,
     copies: [(usize, usize, usize); 4],
+    /// The turn it is counted in flight under.
+    turn: usize,
 }
 
 impl Later {
@@ -323,19 +330,165 @@ impl Later {
         if self.n == 0 {
             return;
         }
-        for &(src, dst, len) in &self.copies[..self.n] {
+        let copies = &self.copies[..self.n];
+        // Inside a batch ([`batched`]): gathered, and in flight until the batch has made them.
+        let gathered = GATHER.with_borrow_mut(|g| match g {
+            Some((all, runs)) => {
+                all.extend_from_slice(copies);
+                runs[self.turn] += 1;
+                true
+            }
+            None => false,
+        });
+        self.n = 0;
+        if gathered {
+            return;
+        }
+        for &(src, dst, len) in &self.copies[..copies.len()] {
             take(src, dst as *mut u8, len);
         }
-        self.n = 0;
-        IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+        IN_FLIGHT[self.turn].fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-/// With the feed's lock held and its queue taken: waits until no announcement's bytes are still being
-/// copied ([`Later`]). None begins while the lock is held.
-fn settle() {
+thread_local! {
+    /// While this thread announces a batch ([`batched`]): the copies its announcements have left to
+    /// make, and how many of them are counted in flight.
+    static GATHER: std::cell::RefCell<Option<(Vec<(usize, usize, usize)>, [u64; 2])>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `announce`, whose announcements ([`written`]) are one batch: their pieces are cut and queued
+/// as ever, each under the lock, and their bytes are copied together when `announce` has returned,
+/// by this thread and the feed's helper threads at once. The title's render thread announces every
+/// page a batch of lists freed where it hands the lists on, with every other recording thread idle
+/// behind it: 1.5 ms of copies a frame there, one after the other (a profile at 35 ms a frame).
+/// Before this returns every copy is made, as before a single announcement returns.
+/// `LARP_FEED_COPY_HELPERS=0`: each announcement copies its own bytes.
+pub fn batched(announce: impl FnOnce()) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !copies_later() || !*ON.get_or_init(|| std::env::var_os("LARP_FEED_COPY_HELPERS").is_none_or(|v| v != "0")) {
+        return announce();
+    }
+    // The copies are made when this goes, whatever `announce` does.
+    struct Batch;
+    impl Drop for Batch {
+        fn drop(&mut self) {
+            let Some((copies, runs)) = GATHER.take() else { return };
+            if runs == [0, 0] {
+                return;
+            }
+            helpers::copy(copies);
+            for (turn, runs) in runs.into_iter().enumerate() {
+                IN_FLIGHT[turn].fetch_sub(runs, Ordering::AcqRel);
+            }
+        }
+    }
+    if GATHER.with_borrow(Option::is_some) {
+        // A batch inside a batch is the outer one's.
+        return announce();
+    }
+    GATHER.set(Some((Vec::new(), [0, 0])));
+    let _batch = Batch;
+    announce();
+}
+
+/// The threads that copy a batch's bytes beside the thread that announced it ([`batched`]).
+mod helpers {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    /// A batch's copies, taken one by one by whoever is free.
+    struct Job {
+        copies: Vec<(usize, usize, usize)>,
+        next: AtomicUsize,
+        done: AtomicUsize,
+    }
+
+    impl Job {
+        fn work(&self) {
+            loop {
+                let at = self.next.fetch_add(1, Ordering::AcqRel);
+                let Some(&(src, dst, len)) = self.copies.get(at) else { return };
+                super::take(src, dst as *mut u8, len);
+                self.done.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// The job the helpers are to look at, and its number.
+    static POSTED: (Mutex<(u64, Option<Arc<Job>>)>, Condvar) = (Mutex::new((0, None)), Condvar::new());
+    /// One batch at a time has the helpers; another meanwhile copies its own.
+    static BUSY: Mutex<()> = Mutex::new(());
+    const HELPERS: usize = 3;
+    /// Under this many bytes or copies a batch is copied by its own thread: waking a helper costs
+    /// more than it copies.
+    const LEAST_BYTES: usize = 256 << 10;
+    const LEAST_COPIES: usize = 4;
+
+    fn helper() {
+        crate::host::frame_thread();
+        let mut seen = 0;
+        loop {
+            let job = {
+                let mut posted = POSTED.0.lock().unwrap_or_else(|e| e.into_inner());
+                while posted.0 == seen {
+                    posted = POSTED.1.wait(posted).unwrap_or_else(|e| e.into_inner());
+                }
+                seen = posted.0;
+                posted.1.clone()
+            };
+            if let Some(job) = job {
+                job.work();
+            }
+        }
+    }
+
+    fn started() -> bool {
+        static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *STARTED.get_or_init(|| {
+            (0..HELPERS).all(|i| std::thread::Builder::new().name(format!("larp-feed-copy-{i}")).spawn(helper).is_ok())
+        })
+    }
+
+    /// Makes every copy of `copies` before it returns.
+    pub(super) fn copy(copies: Vec<(usize, usize, usize)>) {
+        let bytes: usize = copies.iter().map(|c| c.2).sum();
+        let alone = || {
+            for &(src, dst, len) in &copies {
+                super::take(src, dst as *mut u8, len);
+            }
+        };
+        if bytes < LEAST_BYTES || copies.len() < LEAST_COPIES || !started() {
+            return alone();
+        }
+        let Ok(_busy) = BUSY.try_lock() else { return alone() };
+        let all = copies.len();
+        let job = Arc::new(Job { copies, next: AtomicUsize::new(0), done: AtomicUsize::new(0) });
+        {
+            let mut posted = POSTED.0.lock().unwrap_or_else(|e| e.into_inner());
+            posted.0 += 1;
+            posted.1 = Some(job.clone());
+        }
+        POSTED.1.notify_all();
+        job.work();
+        // What a helper took and has not finished: a copy of a page at most.
+        while job.done.load(Ordering::Acquire) < all {
+            std::hint::spin_loop();
+        }
+        POSTED.0.lock().unwrap_or_else(|e| e.into_inner()).1 = None;
+    }
+}
+
+/// With the feed's lock held and its queue taken: the turn that ends here, for [`settle`].
+fn turn_over() -> usize {
+    SENDS.fetch_add(1, Ordering::AcqRel) as usize & 1
+}
+
+/// With the lock let go: waits until no announcement queued under `turn` is still copying its bytes
+/// ([`Later`]). (Not under the lock: a batch in flight goes on announcing, [`batched`].)
+fn settle(turn: usize) {
     let mut spins = 0u32;
-    while IN_FLIGHT.load(Ordering::Acquire) != 0 {
+    while IN_FLIGHT[turn].load(Ordering::Acquire) != 0 {
         spins += 1;
         if spins < 4000 {
             std::hint::spin_loop();
@@ -728,7 +881,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut made: Option<Made> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
-    let mut later = Later { n: 0, copies: [(0, 0, 0); 4] };
+    let mut later = Later { n: 0, copies: [(0, 0, 0); 4], turn: 0 };
     let defer = copies_later();
     loop {
         let mut feed = feed();
@@ -776,7 +929,8 @@ pub fn written(address: usize, len: usize, event: Event) {
         }
         // In flight from before the lock is let go, so a send that takes the queue next waits.
         if later.n > 0 {
-            IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+            later.turn = SENDS.load(Ordering::Acquire) as usize & 1;
+            IN_FLIGHT[later.turn].fetch_add(1, Ordering::AcqRel);
         }
         drop(feed);
         later.run();
@@ -1858,18 +2012,23 @@ fn take_queued_pieces<T>(
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
+    let (queued, buffer, turn) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         if feed.queued.is_empty() {
             return None;
         }
         let queued = std::mem::take(&mut feed.queued);
-        settle();
+        let turn = turn_over();
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
-        let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
+        let Some(heap) = feed.heap.as_ref() else {
+            drop(feed);
+            settle(turn);
+            return None;
+        };
+        (queued, heap.shadow.buffer.clone(), turn)
     };
+    settle(turn);
     if crate::cardzones::times() {
         lie(&queued);
     }
@@ -1881,18 +2040,23 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
+    let (queued, buffer, turn) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         if feed.queued.is_empty() {
             return;
         }
         let queued = std::mem::take(&mut feed.queued);
-        settle();
+        let turn = turn_over();
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
-        let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
+        let Some(heap) = &feed.heap else {
+            drop(feed);
+            settle(turn);
+            return;
+        };
+        (queued, heap.shadow.buffer.clone(), turn)
     };
+    settle(turn);
     if crate::cardzones::times() {
         lie(&queued);
     }

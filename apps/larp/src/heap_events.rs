@@ -432,8 +432,9 @@ static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::
 unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) {
     let tp = &t.transient;
     let mut freed = Vec::new();
+    // The pages' bytes are copied together, by more threads than this one (`heapfeed::batched`).
     // SAFETY: by the contract.
-    unsafe {
+    heapfeed::batched(|| unsafe {
         walk_freed(t, image, batch, |pool, memory, page| {
             freed.push(memory);
             release_page(pool, memory, page);
@@ -443,7 +444,7 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
                 heapfeed::written(memory, page, Event::TransientRetired);
             }
         });
-    }
+    });
     // The page kept at the keep-enqueue before, left since and not released
     // with this batch (its mark is still that cursor).
     if let Some((memory, cursor)) = held.left
