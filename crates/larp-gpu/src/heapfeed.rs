@@ -267,7 +267,82 @@ pub(crate) fn check_on() -> bool {
 }
 
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
+    // Taken some nine thousand times a frame by a dozen of the title's threads at once, for under a
+    // microsecond each: a thread that parks for it costs the next one a wake too, and the line behind
+    // it grows (one run at 38 ms a frame: 40 thread-ms a frame parked here, for 8 ms of work under the
+    // lock). It is spun for first (`LARP_FEED_SPIN=0`: not).
+    if feed_spins() {
+        for round in 0..200u32 {
+            match FEED.try_lock() {
+                Ok(feed) => return feed,
+                Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    for _ in 0..(8u32 << round.min(4)) {
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+        }
+    }
     FEED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn feed_spins() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_FEED_SPIN").is_none_or(|v| v != "0"))
+}
+
+/// Whether an announcement's bytes are copied into their upload memory with the feed's lock let go
+/// ([`Later`]; `LARP_FEED_COPY_LATER=0`: under the lock, as before).
+fn copies_later() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_FEED_COPY_LATER").is_none_or(|v| v != "0"))
+}
+
+/// Announcements whose bytes are being copied with the lock let go ([`Later`]).
+static IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
+
+/// The copies of one announcement's bytes into the upload memory cut for them, made by the announcing
+/// thread once it has let the feed's lock go: the copy was the longest thing done under the lock, and
+/// every thread of the title that writes the heap stood behind it.
+///
+/// The pieces are cut and their copies queued under the lock, in the order of the announcements, and
+/// the announcement is counted in flight ([`IN_FLIGHT`]) before the lock is let go; a send takes the
+/// queue under the lock and waits there until none is in flight ([`settle`]), so no queued copy goes
+/// to the card with its bytes not yet in upload memory, and none begins meanwhile. What this gives
+/// up: with the copy under the lock, two announcements of the same bytes held them as they were at
+/// each one's turn; now the earlier one's copy may read bytes the title has begun to write again.
+/// The later announcement's copy is behind it in the queue either way.
+struct Later {
+    n: usize,
+    copies: [(usize, usize, usize); 4],
+}
+
+impl Later {
+    fn run(&mut self) {
+        if self.n == 0 {
+            return;
+        }
+        for &(src, dst, len) in &self.copies[..self.n] {
+            take(src, dst as *mut u8, len);
+        }
+        self.n = 0;
+        IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// With the feed's lock held and its queue taken: waits until no announcement's bytes are still being
+/// copied ([`Later`]). None begins while the lock is held.
+fn settle() {
+    let mut spins = 0u32;
+    while IN_FLIGHT.load(Ordering::Acquire) != 0 {
+        spins += 1;
+        if spins < 4000 {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
 }
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
@@ -323,8 +398,8 @@ fn take(src: usize, dst: *mut u8, len: usize) {
         return;
     }
     count(FAULTED, 1);
-    // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
-    // by this thread under the feed's lock.
+    // SAFETY: `dst` is mapped upload memory of `len` bytes, a piece cut for
+    // this copy alone, which only this thread writes.
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     if !crate::host::read_title(src as *const u8, into) {
         into.fill(0);
@@ -385,7 +460,7 @@ impl Feed {
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>, later: Option<&mut Later>) -> Result<(), Want> {
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
@@ -400,7 +475,13 @@ impl Feed {
             self.push_queued(buffer, offset, arena, (from - start) as u64, len);
             return Ok(());
         }
-        take(from, data, to - from);
+        match later {
+            Some(later) if later.n < later.copies.len() => {
+                later.copies[later.n] = (from, data as usize, to - from);
+                later.n += 1;
+            }
+            _ => take(from, data, to - from),
+        }
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
     }
@@ -436,7 +517,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        if let Err(want) = feed.queue(start, start, end, &mut made, None) {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -647,6 +728,8 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut made: Option<Made> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
+    let mut later = Later { n: 0, copies: [(0, 0, 0); 4] };
+    let defer = copies_later();
     loop {
         let mut feed = feed();
         let held = std::time::Instant::now();
@@ -664,7 +747,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
+                match feed.queue(start, a, b, &mut made, defer.then_some(&mut later)) {
                     Ok(()) => {
                         kept += b - a;
                         count(2 * event as usize, 1);
@@ -691,7 +774,12 @@ pub fn written(address: usize, len: usize, event: Event) {
                 count(REFUSED + 1, (passed - kept) as u64);
             }
         }
+        // In flight from before the lock is let go, so a send that takes the queue next waits.
+        if later.n > 0 {
+            IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+        }
         drop(feed);
+        later.run();
         count(HELD_US, held.elapsed().as_micros() as u64);
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
@@ -1777,6 +1865,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
             return None;
         }
         let queued = std::mem::take(&mut feed.queued);
+        settle();
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
         let heap = feed.heap.as_ref()?;
         (queued, heap.shadow.buffer.clone())
@@ -1799,6 +1888,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
             return;
         }
         let queued = std::mem::take(&mut feed.queued);
+        settle();
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
         let Some(heap) = &feed.heap else { return };
         (queued, heap.shadow.buffer.clone())
