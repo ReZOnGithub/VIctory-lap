@@ -1206,7 +1206,10 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// stores it reads the record before or after, never a mix.
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
+// (64 until the recording threads' tasks were started longest first: with all of them recording at
+// once, a reader met a write to another slot of its stripe often enough to sleep its millisecond
+// several times a frame, a tenth of the longest task's time in one profile.)
+const STRIPES: usize = 2048;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
 /// A stripe's word: the writes under way below this, the writes done in
 /// units of it.

@@ -1384,7 +1384,29 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
                     GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
                 );
             }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+            // Held some 0.2 ms a frame in all, by every recording thread at its first binds of
+            // the frame: a thread that parks for it waits for a wake as well, and with the
+            // tasks started together they queued for it (a tenth of the longest task's time
+            // in one profile). Spun for first.
+            let mut held = None;
+            for round in 0..400u32 {
+                match GLOBAL_TABLE_LOCK.try_lock() {
+                    Ok(guard) => {
+                        held = Some(guard);
+                        break;
+                    }
+                    Err(std::sync::TryLockError::Poisoned(e)) => {
+                        held = Some(e.into_inner());
+                        break;
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        for _ in 0..(8u32 << round.min(4)) {
+                            std::hint::spin_loop();
+                        }
+                    }
+                }
+            }
+            held.unwrap_or_else(|| GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
         }
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
