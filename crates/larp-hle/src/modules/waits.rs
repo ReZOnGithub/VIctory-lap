@@ -34,9 +34,31 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
         .and_then(|base| caller.checked_sub(base))
         .unwrap_or(0);
     // SAFETY: plain wait.
-    larp_gpu::framewaits::title_sleep(place, ms, || unsafe {
+    let calls = larp_gpu::framewaits::title_sleep(place, ms, || unsafe {
         windows_sys::Win32::System::Threading::Sleep(ms)
     });
+    // With the sums on: whose loop the place is, by the stack of its 1st, 64th and 4096th call.
+    if matches!(calls, 1 | 64 | 4096) {
+        let base = runtime::main_image().unwrap_or(0);
+        let mut frames = [std::ptr::null_mut::<core::ffi::c_void>(); 14];
+        // SAFETY: a buffer of ours of the length given.
+        let got = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+        let stack: Vec<String> = frames[..usize::from(got)]
+            .iter()
+            .map(|&f| match (f as usize).checked_sub(base) {
+                Some(rva) if rva < 0x1000_0000 => format!("+{rva:#x}"),
+                _ => format!("{:#x}", f as usize),
+            })
+            .collect();
+        // SAFETY: a plain query.
+        let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        tracing::info!(place = format_args!("+{place:#x}"), ms, calls, thread, stack = stack.join(" < "), "title Sleep: the stack of a call");
+    }
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn RtlCaptureStackBackTrace(skip: u32, count: u32, trace: *mut *mut core::ffi::c_void, hash: *mut u32) -> u16;
 }
 
 /// Maximum spin window accepted from the environment. Longer windows

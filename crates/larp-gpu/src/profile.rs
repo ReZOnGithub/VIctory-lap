@@ -622,7 +622,14 @@ struct Sampler {
     /// what runs while the others have nothing to do. A chain of jobs that
     /// hops from worker to worker shows here and in no thread's own share.
     alone: FastMap<(u32, u32), u64>,
+    /// `LARP_PROFILE_TIMELINE=<file>`: the first looks one by one (at most [`LINE_MOST`]): microseconds
+    /// since the start, frames presented, thread, node, microseconds on a processor. Written once,
+    /// with the first report: which thread runs what, millisecond by millisecond of a frame.
+    line: Vec<(u64, u32, u32, u32, u32)>,
+    line_out: Option<PathBuf>,
 }
+
+const LINE_MOST: usize = 400_000;
 
 /// See [`Sampler::alone`].
 const ALONE: f64 = 1.5;
@@ -669,6 +676,8 @@ impl Sampler {
             tick_ran: Vec::new(),
             together: [0; 17],
             alone: FastMap::default(),
+            line: Vec::new(),
+            line_out: std::env::var_os("LARP_PROFILE_TIMELINE").map(PathBuf::from),
         }
     }
 
@@ -720,6 +729,10 @@ impl Sampler {
             let cpu: u64 = self.tick_ran.iter().map(|r| r.2.min(weight)).sum();
             let busy = cpu as f64 / weight as f64;
             self.together[(busy.round() as usize).min(16)] += weight;
+            if self.line_out.is_some() && self.line.len() < LINE_MOST {
+                let (at, frames) = (self.wall, self.presented as u32);
+                self.line.extend(self.tick_ran.iter().map(|&(thread, node, cpu)| (at, frames, thread, node, cpu.min(weight) as u32)));
+            }
             if busy <= ALONE {
                 for &(thread, node, cpu) in &self.tick_ran {
                     if cpu > 0 {
@@ -2733,6 +2746,25 @@ impl Sampler {
                     .map(|&(us, (kind, caller, _))| (kind.to_owned(), name(caller).to_owned(), us))
                     .collect(),
             });
+        }
+        if let Some(out) = self.line_out.take() {
+            let mut t = String::new();
+            for (i, thread) in self.threads.iter().enumerate() {
+                let _ = writeln!(t, "thread {i} {} {} {}", thread.id, thread.role.name(), if thread.name.is_empty() { name(starts[i]) } else { &thread.name });
+            }
+            for &(at, frames, thread, node, cpu) in &self.line {
+                let nodes = &self.threads[thread as usize].tree.nodes;
+                let mut at_node = node as usize;
+                let mut path: Vec<&str> = Vec::new();
+                while at_node != 0 {
+                    let resolved = &symbols.resolved[named[thread as usize][at_node] as usize];
+                    path.extend(resolved.funcs.iter().rev().map(|&f| name(f)));
+                    at_node = nodes[at_node].parent as usize;
+                }
+                let _ = writeln!(t, "{at} {frames} {thread} {cpu} {}", path.join(";"));
+            }
+            let _ = std::fs::write(out, t);
+            self.line = Vec::new();
         }
         let total: u64 = self.together.iter().sum();
         if total > 0 {

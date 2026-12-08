@@ -5507,6 +5507,8 @@ impl State {
     /// layout, an entry needs a single slot and none is free, or there is no
     /// scratch memory.
     #[allow(clippy::too_many_arguments)]
+    // (Not inlined: a profile then names its lines, not the caller's one line.)
+    #[inline(never)]
     fn stand(
         &mut self,
         list: &HostList,

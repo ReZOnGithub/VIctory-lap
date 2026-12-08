@@ -216,23 +216,25 @@ const PLACES: usize = 256;
 struct Place {
     at: AtomicUsize,
     sums: [AtomicU64; 4],
+    /// Its calls since the start (not reset by a report).
+    ever: AtomicU64,
 }
 
 static SLEEPS: [Place; PLACES + 1] =
-    [const { Place { at: AtomicUsize::new(0), sums: [const { AtomicU64::new(0) }; 4] } }; PLACES + 1];
+    [const { Place { at: AtomicUsize::new(0), sums: [const { AtomicU64::new(0) }; 4], ever: AtomicU64::new(0) } }; PLACES + 1];
 
 /// The sums of the place `key`, which takes a free one the first time.
-fn place(key: usize) -> &'static [AtomicU64; 4] {
+fn place(key: usize) -> &'static Place {
     for place in &SLEEPS[..PLACES] {
         let at = match place.at.load(Relaxed) {
             0 => place.at.compare_exchange(0, key, Relaxed, Relaxed).err().unwrap_or(key),
             at => at,
         };
         if at == key {
-            return &place.sums;
+            return place;
         }
     }
-    &SLEEPS[PLACES].sums
+    &SLEEPS[PLACES]
 }
 
 /// Two `Sleep` calls from one place on one thread are passes of one loop
@@ -247,12 +249,17 @@ thread_local! {
 
 /// The title called `Sleep(ms)` from `at` (the return address's offset in
 /// its image; 0: from below it), and `sleep` makes the call.
-pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
+///
+/// Returns how many calls the place has made so far (0 without the sums):
+/// the caller logs the stack of a few of them, which tells whose loop it is.
+pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) -> u64 {
     if !crate::cardzones::times() {
-        return sleep();
+        sleep();
+        return 0;
     }
     let key = at + 1;
-    let sums = place(key);
+    let place = place(key);
+    let sums = &place.sums;
     let began = Instant::now();
     if let Some((last, returned)) = LAST_SLEEP.get()
         && last == key
@@ -268,6 +275,7 @@ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
     sums[1].fetch_add(returned.duration_since(began).as_nanos() as u64, Relaxed);
     sums[3].fetch_max(u64::from(ms), Relaxed);
     LAST_SLEEP.set(Some((key, returned)));
+    place.ever.fetch_add(1, Relaxed) + 1
 }
 
 /// The report's line for the title's `Sleep` calls.
