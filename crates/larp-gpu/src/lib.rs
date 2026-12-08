@@ -97,6 +97,8 @@ pub mod overlay;
 mod output_mode;
 pub mod pipeline;
 mod primitive;
+#[cfg(windows)]
+mod profile;
 pub mod query;
 pub mod queue;
 mod queues;

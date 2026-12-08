@@ -10821,6 +10821,8 @@ impl Host {
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
+        #[cfg(windows)]
+        crate::profile::seen(crate::profile::Seen::Submit);
         // Diagnostics: the phases of the submission (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
@@ -14575,6 +14577,15 @@ impl Meter {
     /// one time to the next.
     fn intervals_line(&mut self) {
         let mut times = std::mem::take(&mut self.intervals);
+        // `LARP_INTERVALS=<file>`: every time between presents in microseconds, in order, one line
+        // of them per logged line (the line above gives only their percentiles).
+        if let Some(path) = std::env::var_os("LARP_INTERVALS") {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let line: Vec<String> = times.iter().map(|t| t.to_string()).collect();
+                let _ = writeln!(f, "{}", line.join(" "));
+            }
+        }
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
             times.sort_unstable();

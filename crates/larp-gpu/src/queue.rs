@@ -1180,6 +1180,8 @@ extern "system" fn present(
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
+    #[cfg(windows)]
+    crate::profile::frame();
     #[cfg(feature = "diagnostics")]
     crate::passrec::present_begins();
     // The present is sent ahead too: what waits for a value a flight will
