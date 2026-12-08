@@ -18,6 +18,8 @@
 mod submitzones;
 pub mod framewaits;
 #[cfg(windows)]
+mod spread;
+#[cfg(windows)]
 pub mod waketrace;
 #[cfg(feature = "aftermath")]
 mod aftermath;
