@@ -2,7 +2,9 @@
 //! press host pad slot 0's buttons, sticks and triggers, for runs nobody
 //! plays. Slot 0 is then always connected: the script's state on top of the
 //! host pad there (buttons added, a stick or trigger the script sets taking
-//! its value), or the script's alone with none there. The steps run in the
+//! its value), or the script's alone with none there. A host button already
+//! down at the script's first reading counts once it has been let go (a
+//! sleeping pad's receiver can report one held). The steps run in the
 //! poll thread, so a reading is made per change of the merged state.
 //!
 //! One step a line, `#` starts a comment:
@@ -198,6 +200,11 @@ struct Scripted {
     releases: Vec<(Instant, u32)>,
     sticks: [Option<(f32, f32)>; 2],
     triggers: [Option<f32>; 2],
+    /// Host buttons of slot 0 that were down at the script's first reading
+    /// and have not been up since (none before that reading). They do not
+    /// count: a pad whose receiver reports a button held with nobody at it
+    /// would hide every press of that button the script makes.
+    held_since_start: Option<u32>,
 }
 
 impl Scripted {
@@ -278,7 +285,19 @@ impl Source for Scripted {
             return host;
         }
         self.advance();
-        Some(self.over(host.unwrap_or_default()))
+        let mut host = host.unwrap_or_default();
+        let held = self.held_since_start.get_or_insert_with(|| {
+            if host.buttons != 0 {
+                tracing::warn!(
+                    buttons = format_args!("{:#x}", host.buttons),
+                    "input script: the host pad holds buttons at the script's start; each counts once it has been let go"
+                );
+            }
+            host.buttons
+        });
+        *held &= host.buttons;
+        host.buttons &= !*held;
+        Some(self.over(host))
     }
     fn keys(&mut self) -> Vec<super::KeyState> {
         self.host.keys()
@@ -360,6 +379,7 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
                 releases: Vec::new(),
                 sticks: [None; 2],
                 triggers: [None; 2],
+                held_since_start: None,
             })
         }
         Err((line, e)) => {
@@ -396,6 +416,7 @@ mod tests {
             releases: Vec::new(),
             sticks: [None; 2],
             triggers: [None; 2],
+            held_since_start: None,
         }
     }
 
@@ -415,5 +436,46 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         s.advance();
         assert_eq!(s.buttons & B, B);
+    }
+
+    /// A host pad whose buttons the test sets between readings.
+    struct Held(std::sync::Arc<std::sync::atomic::AtomicU32>);
+
+    impl Source for Held {
+        fn pad(&mut self, _: usize) -> Option<PadState> {
+            Some(PadState {
+                buttons: self.0.load(std::sync::atomic::Ordering::Relaxed),
+                ..PadState::default()
+            })
+        }
+        fn keys(&mut self) -> Vec<super::super::KeyState> {
+            Vec::new()
+        }
+        fn rumbler(&self) -> super::super::Rumbler {
+            Box::new(|_, _, _| {})
+        }
+    }
+
+    #[test]
+    fn a_host_button_down_at_the_start_counts_once_let_go() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let host = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(A | X));
+        let mut s = scripted("");
+        s.host = Box::new(Held(host.clone()));
+        // Held with nobody at the pad: neither button is seen.
+        assert_eq!(s.pad(0).unwrap().buttons, 0);
+        // X let go and pressed again counts; A, still down, does not.
+        host.store(A, Relaxed);
+        assert_eq!(s.pad(0).unwrap().buttons, 0);
+        host.store(A | X, Relaxed);
+        assert_eq!(s.pad(0).unwrap().buttons, X);
+        // A button first pressed after the start counts at once.
+        host.store(A | B, Relaxed);
+        assert_eq!(s.pad(0).unwrap().buttons, B);
+        // The script's own press of the held button is seen.
+        s.buttons = A;
+        assert_eq!(s.pad(0).unwrap().buttons, A | B);
+        // Other slots are the host's as they are.
+        assert_eq!(s.pad(1).unwrap().buttons, A | B);
     }
 }
