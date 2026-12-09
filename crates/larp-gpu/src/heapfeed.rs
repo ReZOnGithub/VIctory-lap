@@ -751,6 +751,10 @@ pub fn written(address: usize, len: usize, event: Event) {
     if local::announce(address, len, event) {
         return;
     }
+    let _after = (stop != 0).then(|| {
+        local::touched(start, address.max(start), end.min(stop));
+        local::After(start, address.max(start), end.min(stop))
+    });
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -1849,9 +1853,16 @@ fn lie(queued: &[Queued]) {
 /// Behind [`line`], where sends were counted ([`lie`]).
 fn lie_line(frames: f64) {
     let c = LIE.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    let j = local::JOINED.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     if c[0] == 0.0 {
         return;
     }
+    tracing::info!(
+        "the fed graphics heap's copies gathered (LARP_CARD_TIMES), per frame: {:.1} pieces joined to their window's block, {:.1} blocks given a region, {:.1} KB between pieces taken with them",
+        j[0],
+        j[1],
+        j[2] / 1e3,
+    );
     tracing::info!(
         "the fed graphics heap's copies by where they lie (LARP_CARD_TIMES), per frame: {:.1} sends of {:.1} copies; sorted by where they go in their send, each against the furthest byte those before it reach: {:.1} begin          before it, {:.1} at it ({:.1} of them with their upload pieces touching too), {:.1} within {LIE_NEAR} bytes          behind it ({:.0} bytes between), {:.1} within {LIE_CLOSE} ({:.1} KB between), {:.1} further; the first of          each send and those further make {:.1} blocks",
         c[0],
@@ -2003,6 +2014,94 @@ mod local {
     /// Counts the sends ([`drain`]).
     static SENDS: AtomicU64 = AtomicU64::new(0);
 
+    // Copies gathered into blocks.
+    //
+    // The title's threads announce their bytes a few kilobytes at a time, piece beside piece out of
+    // the same pools, and every piece was a copy of its own on the copy queue: some six to eight
+    // thousand `CopyBufferRegion` calls a frame on the submitting thread (4 to 8 ms of its 15 where
+    // the scene is heavy, and the frames whose present comes late are the ones with the most),
+    // though sorted by where they go they lie in about a hundred runs with a few hundred bytes
+    // between neighbours. A window of the card buffer ([`WIN`] bytes) now has one copy that the
+    // small pieces written into it are gathered in ([`Block`]), whichever threads announce them:
+    // a piece of at most [`SMALL`] bytes within [`GAP`] bytes of what the window's copy carries,
+    // with that copy still waiting for a send, is joined to it. The copy then has a region of its
+    // chunk that mirrors the window; the piece's bytes and those between are taken there, and one
+    // copy carries them. The bytes between are title memory as it is, which is what the card
+    // holds or is about to be sent for every byte the CPU writes; never the card's own ranges.
+    //
+    // The order of copies: a block has the number of its first piece, and every small piece of
+    // its window after it is in it or begins the window's next block, so blocks of a window are
+    // in the order of their pieces. An announcement that is not gathered (a large one, or one by
+    // the feed's lock) ends the blocks of the windows it touches before its bytes are taken and
+    // again once its copy is queued ([`touched`]): no piece announced after it is in a block
+    // numbered before it. `LARP_FEED_BLOCKS=0`: every piece a copy of its own, as before.
+
+    /// The bytes of a window of the card buffer, and of the region of a chunk that mirrors one.
+    const WIN: u64 = 64 << 10;
+    /// A piece of more than this is a copy of its own.
+    const SMALL: usize = 32 << 10;
+    /// The most bytes between a piece and the block it is joined to.
+    const GAP: u64 = 4096;
+    /// No region yet: the block is one piece, cut like any.
+    const NONE: u64 = u64::MAX;
+
+    /// A window's copy that pieces are joined to while it waits for a send, under the window's lock.
+    struct Block {
+        /// The queue it is on, its place among all that queue ever held, and the chunk it was cut from.
+        owner: Arc<Shared>,
+        abs: u64,
+        chunk: u64,
+        /// Where in the chunk its region begins ([`NONE`]: it has none yet).
+        region: u64,
+        /// What it carries of the card buffer, `[lo, hi)`.
+        lo: u64,
+        hi: u64,
+    }
+
+    /// Per window of the heap, its block. A window's lock is taken before a queue's and before the feed's.
+    static WINDOWS: OnceLock<Box<[Mutex<Option<Block>>]>> = OnceLock::new();
+    /// Since the last line: pieces joined to a block, blocks given a region, bytes between taken.
+    pub(super) static JOINED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+    fn blocks() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("LARP_FEED_BLOCKS").is_none_or(|v| v != "0")) && crate::ab::study("blocks") != Some(false)
+    }
+
+    fn windows() -> &'static [Mutex<Option<Block>>] {
+        WINDOWS.get_or_init(|| {
+            let len = RANGE[1].load(Ordering::Acquire).saturating_sub(RANGE[0].load(Ordering::Acquire));
+            (0..len.div_ceil(WIN) + 1).map(|_| Mutex::new(None)).collect()
+        })
+    }
+
+    /// An announcement that is not gathered takes title bytes `[from, to)` of the heap that begins
+    /// at `start`: the blocks of the windows it touches end here.
+    pub(super) fn touched(start: usize, from: usize, to: usize) {
+        if from >= to || from < start || RANGE[1].load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let windows = windows();
+        for w in (from - start) as u64 / WIN..=(to - 1 - start) as u64 / WIN {
+            if let Some(window) = windows.get(w as usize) {
+                *window.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+    }
+
+    /// [`touched`] again when an announcement that is not gathered has queued its copies.
+    pub(super) struct After(pub(super) usize, pub(super) usize, pub(super) usize);
+
+    impl Drop for After {
+        fn drop(&mut self) {
+            touched(self.0, self.1, self.2);
+        }
+    }
+
+    fn clear(from: usize, to: usize, cards: &[(usize, usize)]) -> bool {
+        !cards.iter().any(|&(a, b)| a < to && b > from)
+    }
+
     fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("LARP_FEED_LOCAL").is_none_or(|v| v != "0"))
@@ -2044,6 +2143,8 @@ mod local {
         chunk: Option<Chunk>,
         number: u64,
         left_behind: Vec<(u64, Option<usize>, u32, u64)>,
+        /// The copies sends have taken from it so far ([`Block::abs`] counts on from them).
+        drained: u64,
     }
 
     struct Shared {
@@ -2117,6 +2218,97 @@ mod local {
         }
     }
 
+    /// Title bytes `[a, b)`, a piece of one window of the heap that begins at `start`: joined to
+    /// the window's block where that may be, else a copy of its own on this thread's queue and
+    /// the window's block from here on. Bytes are taken under the window's lock and the lock of
+    /// the queue the copy is on. False: no upload memory.
+    fn gathered(mine: &Mine, start: usize, a: usize, b: usize) -> bool {
+        let (pa, pb) = ((a - start) as u64, (b - start) as u64);
+        let w = pa / WIN;
+        let Some(window) = windows().get(w as usize) else { return false };
+        let mut window = window.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(block) = window.as_mut() {
+            let gap = if pa > block.hi {
+                Some((block.hi, pa))
+            } else if pb < block.lo {
+                Some((pb, block.lo))
+            } else {
+                None
+            };
+            let near = gap.is_none_or(|(g0, g1)| g1 - g0 <= GAP && clear(start + g0 as usize, start + g1 as usize, &mine.cards.1));
+            let joined = near
+                && 'join: {
+                    let mut queue = lock(&block.owner);
+                    let drained = queue.drained;
+                    // Still waiting for a send, on the chunk its queue's thread still cuts from.
+                    if queue.number != block.chunk || block.abs < drained {
+                        break 'join false;
+                    }
+                    let Some(chunk) = queue.chunk.as_mut() else { break 'join false };
+                    let first = block.region == NONE;
+                    let region = if first {
+                        let at = chunk.used.next_multiple_of(16);
+                        if at + WIN > CHUNK {
+                            break 'join false;
+                        }
+                        chunk.used = at + WIN;
+                        at
+                    } else {
+                        block.region
+                    };
+                    chunk.cut_at = SENDS.load(Ordering::Relaxed);
+                    let (data, base) = (chunk.data, chunk.base);
+                    let mirror = |x: u64| (data + (region + (x - w * WIN)) as usize) as *mut u8;
+                    if first {
+                        take(start + block.lo as usize, mirror(block.lo), (block.hi - block.lo) as usize);
+                        JOINED[1].fetch_add(1, Ordering::Relaxed);
+                    }
+                    take(a, mirror(pa), b - a);
+                    if let Some((g0, g1)) = gap {
+                        take(start + g0 as usize, mirror(g0), (g1 - g0) as usize);
+                        JOINED[2].fetch_add(g1 - g0, Ordering::Relaxed);
+                    }
+                    JOINED[0].fetch_add(1, Ordering::Relaxed);
+                    let (lo, hi) = (block.lo.min(pa), block.hi.max(pb));
+                    let entry = &mut queue.entries[(block.abs - drained) as usize];
+                    entry.offset = base + region + (lo - w * WIN);
+                    entry.at = lo;
+                    entry.len = hi - lo;
+                    drop(queue);
+                    (block.region, block.lo, block.hi) = (region, lo, hi);
+                    true
+                };
+            if joined {
+                return true;
+            }
+        }
+        // A copy of its own, the window's block from here on.
+        let n = pb - pa;
+        let piece = n.max(1).next_multiple_of(16);
+        loop {
+            {
+                let mut queue = lock(&mine.shared);
+                let number = queue.number;
+                if let Some(chunk) = queue.chunk.as_mut().filter(|c| c.used + piece <= CHUNK) {
+                    let at = chunk.used;
+                    chunk.used += piece;
+                    chunk.left += 1;
+                    chunk.cut_at = SENDS.load(Ordering::Relaxed);
+                    let (dst, offset, buffer, arena) = (chunk.data + at as usize, chunk.base + at, chunk.buffer.clone(), chunk.arena);
+                    take(a, dst as *mut u8, b - a);
+                    let seq = SEQ.fetch_add(1, Ordering::AcqRel);
+                    let abs = queue.drained + queue.entries.len() as u64;
+                    queue.entries.push(Entry { seq, offset, at: pa, len: n, chunk: number, buffer, arena });
+                    *window = Some(Block { owner: mine.shared.clone(), abs, chunk: number, region: NONE, lo: pa, hi: pb });
+                    return true;
+                }
+            }
+            if !next_chunk(&mine.shared) {
+                return false;
+            }
+        }
+    }
+
     /// The announcement of `[address, address + len)` as `super::written` makes it, by this
     /// thread's chunk and queue. False: not made here (the caller goes the feed's way).
     pub(super) fn announce(address: usize, len: usize, event: Event) -> bool {
@@ -2148,9 +2340,31 @@ mod local {
                 mine.cards = (CARDS_VERSION.load(Ordering::Acquire), feed.cards_own.clone());
             }
             let mut kept = 0;
+            let blocks = blocks();
             let pieces = outside(from, to, &mine.cards.1);
             for (a, b) in pieces {
                 let n = (b - a) as u64;
+                // A small piece, window by window: joined to the thread's last copy there, or its own.
+                if blocks && b - a <= SMALL {
+                    let mut x = a;
+                    while x < b {
+                        let y = b.min(start + ((((x - start) as u64) / WIN + 1) * WIN) as usize);
+                        if !gathered(mine, start, x, y) {
+                            no_upload_memory();
+                            return;
+                        }
+                        x = y;
+                    }
+                    if !QUEUED.load(Ordering::SeqCst) {
+                        QUEUED.store(true, Ordering::SeqCst);
+                    }
+                    kept += b - a;
+                    count(2 * event as usize, 1);
+                    count(2 * event as usize + 1, n);
+                    continue;
+                }
+                touched(start, a, b);
+                let _after = After(start, a, b);
                 let piece = n.max(1).next_multiple_of(16);
                 // The piece: cut under the queue's lock.
                 let cut = loop {
@@ -2182,8 +2396,9 @@ mod local {
                     if let Some(chunk) = queue.chunk.as_mut() {
                         chunk.cutting -= 1;
                     }
+                    // (Not with blocks: the copy before may be a window's block.)
                     let merged = match queue.entries.last_mut() {
-                        Some(prev) if prev.chunk == number && prev.offset + prev.len == offset && prev.at + prev.len == at => {
+                        Some(prev) if !blocks && prev.chunk == number && prev.offset + prev.len == offset && prev.at + prev.len == at => {
                             prev.len += n;
                             true
                         }
@@ -2224,6 +2439,7 @@ mod local {
             let mut queue = lock(shared);
             let n = queue.entries.partition_point(|e| e.seq < before);
             let taken: Vec<Entry> = queue.entries.drain(..n).collect();
+            queue.drained += n as u64;
             let current = queue.number;
             for e in taken {
                 if e.chunk == current {
