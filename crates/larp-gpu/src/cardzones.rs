@@ -1027,6 +1027,42 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    // The whole by class of work (the forty heaviest are a small part where
+    // the time is spread over a thousand kinds), and with
+    // `LARP_CARD_TIMES_OUT=<file>` every kind of the latest report, heaviest
+    // first: `ms a frame<TAB>stretches a frame<TAB>longest ms<TAB>name`.
+    let mut classes: [(f64, f64, usize, &str); 5] =
+        [(0.0, 0.0, 0, "draws"), (0.0, 0.0, 0, "dispatches"), (0.0, 0.0, 0, "the layer's own lists and work"), (0.0, 0.0, 0, "list starts"), (0.0, 0.0, 0, "other")];
+    for (ms, stretches, _, name) in all.iter().filter(|(_, _, _, name)| !name.starts_with(BETWEEN)) {
+        let class = if name.starts_with(DRAWS) {
+            0
+        } else if name.starts_with("compute ") {
+            1
+        } else if name.starts_with("layer: ") {
+            2
+        } else if name.starts_with(START) {
+            3
+        } else {
+            4
+        };
+        classes[class].0 += ms;
+        classes[class].1 += stretches;
+        classes[class].2 += 1;
+    }
+    tracing::info!(
+        "the card's time by class of work (LARP_CARD_TIMES), per frame over {frames:.0} frames, without the time between lists: {}",
+        classes
+            .iter()
+            .map(|(ms, stretches, kinds, name)| format!("{name} {ms:.2} ms in {stretches:.0} stretches of {kinds} kinds"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
+    if let Some(path) = std::env::var_os("LARP_CARD_TIMES_OUT").filter(|p| !p.is_empty()) {
+        let text: String = all.iter().map(|(ms, n, longest, name)| format!("{ms:.4}\t{n:.1}\t{longest:.3}\t{name}\n")).collect();
+        if let Err(e) = std::fs::write(&path, text) {
+            tracing::warn!(%e, "the card's time by what ran: the file of all kinds (LARP_CARD_TIMES_OUT) was not written");
+        }
+    }
     let heaviest: Vec<String> =
         all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();

@@ -17666,7 +17666,14 @@ impl Host {
                     size_of_val(&options) as u32,
                 )
             };
-            if asked.is_ok() && options.GPUUploadHeapSupported.as_bool() {
+            // `LARP_GPU_UPLOAD=0`: as on a device without it (buffers the
+            // CPU fills in system memory, copied to the card by its copy
+            // queue), to compare the two ways on one PC.
+            if std::env::var_os("LARP_GPU_UPLOAD").is_some_and(|v| v == "0") {
+                tracing::info!(supported = false, "card memory the CPU maps (LARP_GPU_UPLOAD=0)");
+                crate::nvapi::note_status("off (LARP_GPU_UPLOAD=0)");
+                None
+            } else if asked.is_ok() && options.GPUUploadHeapSupported.as_bool() {
                 tracing::info!(supported = true, way = "GPU_UPLOAD", "card memory the CPU maps");
                 crate::nvapi::note_status("D3D12 GPU_UPLOAD already active (CVV not needed)");
                 Some(Kind::GpuUpload)
