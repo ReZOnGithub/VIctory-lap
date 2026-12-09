@@ -97,6 +97,7 @@ pub fn long_task(k: usize, begins: bool) -> bool {
 #[cfg(windows)]
 mod relay;
 mod perf_flags;
+pub use perf_flags::opt_fence_wait;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
