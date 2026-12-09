@@ -11,7 +11,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 | **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Run `larp.exe nv-profile --mb 2048` (or `1024`) as Admin.<br>**AMD / Low VRAM:** Use `series-s.cmd`, lower `stream_budget`, delete `Larp\cache`. |
 | **`-2005270522`** | `0x887A0006` | `DXGI_ERROR_DEVICE_HUNG` | See section 2A. Include the removal reason and DRED output from `play.log` when reporting the hang. |
 | **`-1073741819`** | `0xC0000005` | Access violation | If `crashes.log` names `amdxc64.dll` during shader compilation on Windows Radeon, see section 2B for the AMD build. |
-| **`-1073740791`** | `0xC0000409` | Intentional abort (`WaterTarget: no host copy of the texture; stopping`) | **Laptops/Dual-GPU:** Force `Larp\bin\larp.exe` to **High Performance GPU** in Windows Graphics Settings.<br>**8 GB GPUs:** Use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
+| **`-1073740791`** | `0xC0000409` | Abort | Check the last diagnostic in `play.log` or `crashes.log` first. If it says `(WaterTarget): no host copy of the texture; stopping`, follow section 2C. |
 | **`78`** | `0x4E` | larp's own stop: the GPU has no DirectX ray tracing (`host device: unsupported GPU` in `play.log`) | Not supported (see the GTX 10-Series entry in section 4). `LARP_ALLOW_NO_RT=1` runs anyway, expect a crash in 3D scenes. Under Wine/Proton, check `VKD3D_CONFIG` for `nodxr`. |
 | **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `Larp\data\7952987A\crashes.log` against **Section 3** below! (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
 
@@ -32,6 +32,11 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   2. `set LARP_BYTE_VIEWS=0` — buffer views by element instead of the 1.620 byte-offset views.
   3. `set LARP_SHADER_REPLACE=0` — no replacement shaders (first start rebuilds the affected pipelines).
   Then `series-s.cmd`. The first switch that makes the removal go away names the suspect. The log also names Windows' TDR settings (`TdrLevel`, `TdrDelay`, `TdrDdiDelay`), and warns when a GPU hang would freeze the PC or blue-screen it instead of ending the run with a device removal.
+- **Intel Arc B570/B580 (`0x887A0006`):** Reports in [#2246](https://github.com/larpcity/larp/issues/2246) distinguish two failure paths.
+  With RT off, DRED reports page faults during indirect mesh, copy, or compute work, including faults inside freed placed-buffer memory. With RT on, a separate failure can stop in an inline RayQuery compute dispatch.
+  A separate Intel Xe2 shader-correctness change is proposed in [#4533](https://github.com/larpcity/larp/pull/4533): a TGSM-only LDS fence, safer constant-selector permutation lowering, and an Intel-specific shader-cache key. It does not claim to fix the RT-off placed-buffer lifetime fault described here.
+  A community B580 v4.1 build reduced the frequency of failures, but its B570 bisect reproduced page faults within roughly 1.5–3 minutes when individual command-memory, list-cut, per-list-allocation, or mesh-rest guards were disabled; a run with the guards enabled still faulted. These are mitigations, not a confirmed root fix, and those switches are specific to that community build.
+  Set `LARP_D3D12_DRED=1`, test RT on and off separately, and attach `zip-logs` with the GPU, driver, build, and RT state. Intel's DRED runtime may return `PageFaultVA` without its top 16 bits; current LARP logs show the raw address and its sign-extended `(read as ...)` form.
 - **On AMD GPUs (e.g., RX 6700 XT / 6900 XT / 7000 / 9000):**
   - Launch with **`series-s.cmd`** first (Series X mode allocates significantly larger heaps and ray-tracing pools).
   - Delete `Larp\cache` after updating drivers or `larp.exe`.
@@ -48,20 +53,19 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   3. Launch `series-s.cmd`.
   4. If a specific new shader hash still faults on an experimental AMD driver, you can skip it via `$env:LARP_LEAVE_OUT = '<16-char-hex-hash>'`.
 
-### C. `exit -1073740791` (`WaterTarget: no host copy of the texture; stopping`)
-- Also check your Windows **commit limit**: this title allocates far beyond physical RAM. Press `Win+R`, run `SystemPropertiesPerformance.exe` → Advanced → Virtual memory: use **System managed size**, or a custom pagefile of at least **2× your physical RAM**, on an SSD with free space. A small/disabled pagefile on 16–32 GB machines is a known cause of this exit (and of multi-second freezes while Windows expands commit).
-- **Cause:** `larp` could not allocate the host D3D12 texture/readback copy for `WaterTarget` at startup.
-- **Fix 1 (90% of cases — Laptops & Desktop CPUs with iGPUs like Ryzen 7000/9000 or Intel non-F):**
-  - Windows routed `larp.exe` to your integrated Radeon/Intel graphics instead of your dedicated GPU!
-  - Go to **Windows Settings > System > Display > Graphics**, click **Add desktop app**, browse to `Larp\bin\larp.exe`, and set it to **High Performance**.
-- **Fix 2 (Tight VRAM on 6–8 GB GPUs):**
-  - Use **`series-s.cmd`** (not `series-x.cmd`).
-  - Edit `Larp\options.ini` and set `stream_budget = 2000` (or `2500`).
-  - Close VRAM-heavy background apps (web browsers, Wallpaper Engine, hardware-accelerated overlays).
+### C. `exit -1073740791` (`(WaterTarget): no host copy of the texture; stopping`)
+- **First check host-device initialization.** The final `WaterTarget` message means the CPU readback path has no usable host copy; by itself it does **not** prove VRAM exhaustion. Inspect the earlier startup lines in `play.log`:
+  - `host device: no D3D12 device; command lists will not run` marks host-device initialization failure. Use the attached `error` field and the preceding adapter lines to distinguish missing enhanced-barrier support or interfaces (`D3D12_OPTIONS12.EnhancedBarriersSupported`, `ID3D12Device10`, or `ID3D12GraphicsCommandList7`), a failed `D3D12CreateDevice` call (the default-adapter fallback can report an earlier candidate's error), and command-queue or fence creation failing after adapter selection. If the error points to missing capabilities, verify that your GPU meets the D3D12 requirements and update its driver.
+  - `host device: skipping adapter without enhanced barriers` or `host device: skipping adapter (D3D12CreateDevice failed)` only means that candidate adapter was rejected; check whether `host device: selected high-performance adapter` appears afterward. Note that if all enumerated candidates are skipped and the default-adapter fallback succeeds without logging `selected`, startup continues normally — `host device: no D3D12 device; command lists will not run` is the definitive host-initialization failure line.
+- **If a host device was created successfully**, investigate why the texture/readback copy could not be made:
+  - Scroll up above the final `ERROR` in `play.log` for a `WARN` line saying `no host texture`, which includes the creation error, resource description, and layout; include that line in bug reports.
+  - **Laptops & desktop CPUs with an iGPU:** set `Larp\bin\larp.exe` to **High Performance** in **Windows Settings > System > Display > Graphics** so Windows does not route it to integrated graphics.
+  - **Tight VRAM on 6–8 GB GPUs:** use **`series-s.cmd`** (not `series-x.cmd`), keep `stream_budget = default` (on cards with less than 10 GiB of dedicated VRAM, automatic sizing picks one-third of the smaller of dedicated VRAM and the process's current card budget) or set `stream_budget = 2500` for 8–12 GB cards in `Larp\options.ini` (consistent with section 2A; avoid pinning overly low manual values unless testing 6 GB cards), and close VRAM-heavy background apps (web browsers, Wallpaper Engine, hardware-accelerated overlays).
+  - **Windows commit pressure:** press `Win+R`, run `SystemPropertiesPerformance.exe`, then open **Advanced > Virtual memory** and choose **System managed size** on an SSD with free space.
 
 ### D. `Error: no replacement shaders: none of these folders exists`
 - **Cause:** You ran `larp.exe` outside the Larp runtime folder. (A source build run from `target\release\` finds `target\shader-replace` on its own; with a custom `CARGO_TARGET_DIR`, set `LARP_SHADER_REPLACE` to the repository's `target\shader-replace`.)
-- **Fix:** Copy `larp.exe` into your full Larp package's **`Larp\bin\`** folder (right beside `shader-replace\`, `dlss\`, and `fsr\`), and start the game via `series-s.cmd` or `series-x.cmd`.
+- **Fix:** Copy `larp.exe` into your full Larp package's **`Larp\bin\`** folder (right beside `shader-replace\`, `dlss\`, and `fsr\`), and start the game via `series-s.cmd` or `series-x.cmd`. To run a source build's `target\release\larp.exe` in place, see [Running a source build in place](../README.md#running-a-source-build-in-place) for the other runtime files.
 
 ### E. Command Prompt Opens and Closes Immediately
 - **Cause:** Either `configure.cmd` was never run (`no game-dir.txt`), `game-dir.txt` points to the wrong folder (no `game_scarlett_master.exe`), `options.ini` has an invalid value (`frame_rate` only accepts `30`, `40`, or `60`), or you double-clicked `larp.exe` directly.
@@ -151,6 +155,9 @@ Match the **`+0x...`** offset after `dll` to the table below:
   - The log (`logs\play.log`) now tells you exactly: search `controls.ini` — either `loaded custom controls.ini path=... entries=N` or `no controls.ini found (default keybinds in use)` listing every path searched. Put `controls.ini` next to `options.ini` (the `Larp\` folder root), or set `LARP_CONTROLS_INI` to its full path. In-game, **F10 → Controls** (v1.1.3+) edits and saves it live.
 - **Pipelines Compile Again on Every Launch (Same Version):**
   - Check the release's **Shader/pipeline cache** label first (NONE updates never recompile). If it still recompiles: (1) you are launching from a different folder than last time — `cache\` lives in the `Larp\` folder, so don't alternate between two extracts; (2) something deletes `cache\` (antivirus cleanup, extracting updates over the folder with "delete extra files"); (3) you updated across a FULL-cache release. Copy `cache\` + `data\` + `game-dir.txt` when moving folders.
+- **Windows warns about low commit headroom during play**
+  - If `play.log` says `Windows commit headroom fell below 4 GiB`, Larp has stopped retaining additional drawn pipelines and quad mask variants because Windows is close to its system-wide commit limit. In Task Manager, open **Performance → Memory** and compare the two **Committed** numbers (in use / limit). Under **Details**, right-click a column heading, choose **Select columns → Commit size**, then sort that column largest first. Compare readings over time to see which process is growing.
+  - After a crash, check **Event Viewer → Windows Logs → System** around the warning. Convert timestamps ending in `Z` in `play.log` from UTC to Event Viewer's local time. If Windows recorded **Resource-Exhaustion-Detector** event **2004**, its message names the largest consumers at that moment. On an [RTX 3060 12 GB system](https://github.com/larpcity/larp/issues/2446#issuecomment-7534803812), a peripheral utility had committed 29.9 GB and Larp 22.8 GB. Check for a growing background process before changing the page file.
 - **Pipelines That Were Compiled Before Hitch on First Use Again (Suspect Warm Manifest):**
   - The start skips pipelines whose compiled file is already on disk using `warm-manifest-v1.bin` in `cache\pipelines\blobs-...\` (or under `LARP_PIPELINE_CACHE_DIR`). It is rebuilt by itself for a new larp build, driver, D3D12 runtime, replacement shaders, translation setting, or any other `LARP_`/`VKD3D_` setting except runtime-only ones (`LARP_LOG`, `LARP_PRELOAD*`, `LARP_KEEP_*`, `LARP_QUAD_PREWARM`, ...), and an entry whose file is missing is compiled as usual. If you still suspect it, close larp and delete just `warm-manifest-v1.bin` (the next start translates every listed pipeline once and writes it again), or run once with `LARP_WARM_MANIFEST=verify` and look for `pipeline warm manifest: an entry names another blob` in `play.log`. `LARP_WARM_MANIFEST=0` turns it off. Do not delete the rest of `cache\` for this.
 - **Stuck in First-Person View After an Update:**
@@ -175,5 +182,34 @@ If your issue isn't solved above, bundle your logs with the following steps. The
 2. Find the generated `larp-logs-<timestamp>.zip` inside **`Larp\logs\`**.
 3. Open a new issue at **[github.com/larpcity/larp/issues](https://github.com/larpcity/larp/issues)** and attach:
    - The `larp-logs-*.zip` file
-   - Your **GPU model + VRAM**, **driver version**, **CPU**, and **RAM**
+   - Your **GPU model + VRAM**, **driver version**, **CPU**, and **RAM** (builds that print the header below already have them in the log)
    - Whether you launched **`series-s.cmd`** or **`series-x.cmd`**
+
+The `.bat` launchers from `docs/launchers` run `zip-logs` by themselves when the game ends with a code other than `0`, and print the zip's path before the window closes.
+
+**What the zip holds:** every `*.log` and `*.txt` in `logs\` and `bin\logs\`, `options.ini`, `BUILD.txt`, `controls.ini`, each title's `crashes.log` and `settings.ini`, and the text files beside the compiled pipelines (`static-samplers.txt`, `quad-pipelines.txt`, `drawn-pipelines.txt`, under `cache/pipelines/` in the zip). Compiled pipelines, saves and Aftermath dumps are not included.
+
+### What the first lines of `play.log` say
+
+Each run starts its log with which larp it is and what it runs on, so a report can be read without asking:
+
+```
+larp           build v1.3.0-amd (AMD build), commit 0123456789ab
+exe            larp.exe 41234432 bytes, SHA-256 <64 hex digits>
+os             Windows 10.0 build 26100
+cpu            AMD Ryzen 7 7800X3D 8-Core Processor, 16 logical processors
+memory         32768 MB of RAM; commit limit 40960 MB (RAM and page file)
+launch         --console series-s --execute; LARP_CONTROLS=mnk LARP_DATA_DIR=<path> ...
+```
+
+- `larp`: the release the program was built as. If it is not the version you meant to install, an older copy is being started.
+- `exe`: compare the SHA-256 with the release's file to rule out a damaged or modified `larp.exe`.
+- `os`: under Wine or Proton it names Wine's version and the host's kernel.
+- `launch`: the options of `larp run` and every `LARP_*` variable set. A variable whose value is a path is listed by name only.
+- `gpu` follows a few lines later, once the D3D12 device is made: the card's name, vendor and device id, driver version, its memory and the budget Windows gives the game.
+
+No computer name, account name or serial number is written.
+
+### "does not translate" lines
+
+`shader: 29 of the title's 29 compute programs without a DXIL part did not translate ... (known, harmless, see #81)` is expected on every run that translates shaders and is not a crash cause. A `WARN ... shader: does not translate` line with a `hash=` is a different program: include it in a report.
