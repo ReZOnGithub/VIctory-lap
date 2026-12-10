@@ -717,13 +717,53 @@ pub fn task(k: usize, begins: bool) -> bool {
     // SAFETY: a relay is a static; a proxy in its list is alive (it leaves the list at its end).
     unsafe {
         let relay = &*mine;
-        relay.drain();
+        // With `LARP_CARD_TIMES`: how long the task waits here for its relay, and the words
+        // that stood written and not made when it came ([`line`]).
+        if crate::cardzones::times() {
+            let k = ALL.iter().position(|r| r.get().copied().flatten().is_some_and(|r| std::ptr::eq(r, relay))).unwrap_or(0);
+            let behind = relay.written.0.load(Ordering::Acquire) - relay.made.0.load(Ordering::Acquire);
+            let began = std::time::Instant::now();
+            relay.drain();
+            ENDS[k][0].fetch_add(1, Ordering::Relaxed);
+            ENDS[k][1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            ENDS[k][2].fetch_add(behind, Ordering::Relaxed);
+            ENDS[k][3].fetch_max(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        } else {
+            relay.drain();
+        }
         for list in relay.lists.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
             let _ = (*(list as *const Proxy)).relay.compare_exchange(mine.cast_mut(), std::ptr::null_mut(), Ordering::AcqRel, Ordering::Acquire);
         }
         relay.busy.store(false, Ordering::Release);
     }
     true
+}
+
+/// Per relay, since the log's last line: tasks ended, the microseconds they waited for the relay at
+/// their end, the words that stood written then, the longest wait.
+static ENDS: [[AtomicU64; 4]; RELAYS] = [const { [const { AtomicU64::new(0) }; 4] }; RELAYS];
+
+/// The log's line of the waits at the tasks' ends (`LARP_CARD_TIMES`).
+pub(crate) fn line(frames: f64) {
+    let said: Vec<String> = ENDS
+        .iter()
+        .enumerate()
+        .filter_map(|(k, e)| {
+            let [n, us, words, longest] = [0, 1, 2, 3].map(|i| e[i].swap(0, Ordering::Relaxed));
+            (n > 0).then(|| {
+                format!(
+                    "relay {k}: {:.1} tasks a frame, {:.2} ms a frame waited at their end (the longest {:.2} ms), {:.0} words behind then",
+                    n as f64 / frames,
+                    us as f64 / 1e3 / frames,
+                    longest as f64 / 1e3,
+                    words as f64 / n as f64
+                )
+            })
+        })
+        .collect();
+    if !said.is_empty() {
+        tracing::info!("list relays, the tasks' ends (LARP_CARD_TIMES), per frame: {}", said.join("; "));
+    }
 }
 
 /// `run(a, b, c)` by the thread beside the calling one, behind the calls it has written; false
