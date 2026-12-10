@@ -1064,6 +1064,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
+            // With `LARP_CARD_TIMES`: the global barriers by their four values ([`kinds_line`]).
+            if crate::cardzones::times() {
+                let mut kinds = KINDS.lock().unwrap_or_else(|e| e.into_inner());
+                for g in &read.kept {
+                    *kinds.entry((g.sync[0], g.sync[1], g.access[0], g.access[1])).or_default() += 1;
+                }
+            }
             record(&list.list7, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
@@ -1077,6 +1084,32 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.twins.clear();
         read.orders_indirect
     })
+}
+
+/// The title's buffer barriers passed as global ones since the log's last line, by sync before,
+/// sync after, access before, access after.
+static KINDS: std::sync::Mutex<std::collections::BTreeMap<(u32, u32, u32, u32), u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The log's line of them (`LARP_CARD_TIMES`), the twelve most frequent.
+pub(crate) fn kinds_line(frames: f64) {
+    let kinds = std::mem::take(&mut *KINDS.lock().unwrap_or_else(|e| e.into_inner()));
+    if kinds.is_empty() {
+        return;
+    }
+    let mut all: Vec<_> = kinds.into_iter().collect();
+    all.sort_by_key(|k| std::cmp::Reverse(k.1));
+    let total: u64 = all.iter().map(|k| k.1).sum();
+    let said: Vec<String> = all
+        .iter()
+        .take(12)
+        .map(|((sb, sa, ab, aa), n)| format!("{:.0} sync {sb:#x}>{sa:#x} access {ab:#x}>{aa:#x}", *n as f64 / frames))
+        .collect();
+    tracing::info!(
+        "the title's buffer barriers passed as global ones (LARP_CARD_TIMES), per frame: {:.0} of {} kinds: {}",
+        total as f64 / frames,
+        all.len(),
+        said.join("; ")
+    );
 }
 
 /// A legacy transition of the title's (`ResourceBarrier`) of title texture

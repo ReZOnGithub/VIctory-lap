@@ -15081,6 +15081,7 @@ impl Meter {
             crate::mips::line(frames);
             crate::spares::line(frames);
             crate::relay::line(frames);
+            crate::barriers::kinds_line(frames);
             crate::texevents::ahead_line(frames);
             crate::slotfree::line(frames);
             #[cfg(feature = "diagnostics")]

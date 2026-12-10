@@ -386,6 +386,13 @@ unsafe extern "system" fn barrier(this: *mut Proxy, count: u64, at: u64) -> u64 
     // barriers are copied behind the groups, and the copy of the group names them there.
     unsafe {
         let p = &*this;
+        // With `LARP_CARD_TIMES`: the calls, and their barriers by kind ([`line`]).
+        if crate::cardzones::times() && at != 0 {
+            BARRIERS[0].fetch_add(1, Ordering::Relaxed);
+            for g in std::slice::from_raw_parts(at as *const Group, count as u32 as usize) {
+                BARRIERS[1 + (g.kind as usize).min(2)].fetch_add(u64::from(g.count), Ordering::Relaxed);
+            }
+        }
         let Some(relay) = p.relaying() else {
             return p.direct(S, [count, at, 0, 0, 0, 0]);
         };
@@ -743,8 +750,22 @@ pub fn task(k: usize, begins: bool) -> bool {
 /// their end, the words that stood written then, the longest wait.
 static ENDS: [[AtomicU64; 4]; RELAYS] = [const { [const { AtomicU64::new(0) }; 4] }; RELAYS];
 
+/// Since the log's last line: `Barrier` calls on host lists, and their global, texture and buffer
+/// barriers.
+static BARRIERS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 /// The log's line of the waits at the tasks' ends (`LARP_CARD_TIMES`).
 pub(crate) fn line(frames: f64) {
+    let b = [0, 1, 2, 3].map(|i| BARRIERS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if b[0] > 0.0 {
+        tracing::info!(
+            "host lists' barriers (LARP_CARD_TIMES), per frame: {:.0} calls with {:.0} global, {:.0} texture and {:.0} buffer barriers",
+            b[0],
+            b[1],
+            b[2],
+            b[3]
+        );
+    }
     let said: Vec<String> = ENDS
         .iter()
         .enumerate()
