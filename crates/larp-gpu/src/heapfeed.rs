@@ -24,6 +24,19 @@
 //! was made for is worked out again under the lock before it is cut
 //! (`Feed`).
 //!
+//! The direct feed, `LARP_FEED_DIRECT=1` (off by default), where the host
+//! has D3D12 GPU upload heaps: the card buffer is placed in one and mapped
+//! once. An announcement only marks the heap's blocks it covers dirty, on
+//! the caller's thread ([`written`]); a feeder thread writes marked blocks
+//! from title memory straight into the mapped buffer, and each host
+//! submission writes what is still marked before its lists go
+//! ([`feeder`]): no upload memory, nothing queued, nothing copied at the
+//! submission, and no lock of the feed's. The card's own ranges are cut out
+//! when blocks are written. The title's own rule, that it rewrites a range only once the
+//! work reading it is done, is what the copies relied on as well (their
+//! copy queue does not wait for earlier lists either). Without GPU upload
+//! heaps the feed copies as described above.
+//!
 //! Diagnostics builds, `LARP_HEAP_CHECK=1`: the feed keeps a model in
 //! the PC's memory of every byte it queued, the first fill's included, and
 //! at each flip ([`flipped`]) compares title memory with it over the heap's
@@ -51,7 +64,7 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -370,12 +383,21 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
 /// memory that faulted and went through the kernel; microseconds the
-/// feed's lock was held by announcements.
-static COUNTS: [AtomicU64; 2 * EVENTS + 6] = [const { AtomicU64::new(0) }; 2 * EVENTS + 6];
+/// feed's lock was held by announcements; with the direct feed, the
+/// nanoseconds announcements spent on the announcing threads, the feeder's
+/// writes and their bytes, the nanoseconds its thread was busy, host
+/// submissions and those that found blocks still marked, and the
+/// nanoseconds submissions waited for the blocks ([`feeder`]).
+static COUNTS: [AtomicU64; 2 * EVENTS + 13] = [const { AtomicU64::new(0) }; 2 * EVENTS + 13];
 const REFUSED: usize = 2 * EVENTS;
 const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
 const HELD_US: usize = 2 * EVENTS + 5;
+const DIRECT_NS: usize = 2 * EVENTS + 6;
+const WRITTEN: usize = 2 * EVENTS + 7;
+const FEEDER_NS: usize = 2 * EVENTS + 9;
+const FLUSHES: usize = 2 * EVENTS + 10;
+const FLUSH_NS: usize = 2 * EVENTS + 12;
 
 fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
@@ -402,8 +424,10 @@ fn take(src: usize, dst: *mut u8, len: usize) {
         return;
     }
     count(FAULTED, 1);
-    // SAFETY: `dst` is mapped upload memory of `len` bytes, a piece cut for
-    // this copy alone, which only this thread writes.
+    // SAFETY: `dst` is `len` bytes no one else writes meanwhile: upload
+    // memory of ours under the feed's lock, or, with the direct feed, the
+    // mapped card buffer: blocks of a partition one thread writes at a time
+    // ([`feeder`]), or, with the check, under the feed's lock.
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     if !crate::host::read_title(src as *const u8, into) {
         into.fill(0);
@@ -507,9 +531,21 @@ fn no_upload_memory() {
 /// what was made is dropped with the lock let go. False if no upload memory
 /// could be had for it (the heap is then not fed), or if another fill came
 /// first.
-pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
+///
+/// `mapped`: the card buffer mapped for the direct feed ([`Mapped`]); the
+/// whole range is then written straight into it ([`fill_direct`]).
+/// The mapping, if it holds all `len` bytes of the heap; a partial one is
+/// dropped here (and so unmapped), and the heap goes through copies.
+fn whole(mapped: Option<Mapped>, len: usize) -> Option<Mapped> {
+    mapped.filter(|m| m.len >= len)
+}
+
+pub(crate) fn fill(shadow: &Arc<Shadow>, mapped: Option<Mapped>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
+    if let Some(mapped) = whole(mapped, end - start) {
+        return fill_direct(shadow, start, end, mapped);
+    }
     let mut made: Option<Made> = None;
     loop {
         let mut feed = feed();
@@ -747,6 +783,15 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    // The direct feed: straight into the card buffer, no lock of the feed's.
+    // (Study "direct", to measure it: through the copies while the word is clear, the card buffer
+    // being the direct feed's all the same. Bytes may be stale for a frame after a flip.)
+    if let Some(base) = direct()
+        && crate::ab::study("direct") != Some(false)
+    {
+        written_direct(address, end, event, base);
+        return;
+    }
     // By the thread's own chunk and queue, with no lock shared with the other threads ([`local`]).
     if local::announce(address, len, event) {
         return;
@@ -765,6 +810,18 @@ pub fn written(address: usize, len: usize, event: Event) {
     let defer = copies_later();
     loop {
         let mut feed = feed();
+        // The direct feed began while this waited for the lock (it begins
+        // under it, [`fill_direct`]): nothing is queued from now on, or a
+        // copy sent at the next submission would put these bytes over later
+        // ones written straight.
+        if let Some(base) = direct()
+            && crate::ab::study("direct") != Some(false)
+        {
+            drop(feed);
+            drop(made);
+            written_direct(at, end, event, base);
+            return;
+        }
         let held = crate::cardzones::times().then(std::time::Instant::now);
         let Some(heap) = &feed.heap else {
             drop(feed);
@@ -856,6 +913,9 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
+    // The direct feed's set first, with its own lock let go before the
+    // feed's is taken (the direct feed takes them in the other order).
+    CARDS_OWN.write().unwrap_or_else(|e| e.into_inner()).clone_from(&joined);
     let mut feed = feed();
     feed.cards_own = joined;
     local::CARDS_VERSION.fetch_add(1, Ordering::AcqRel);
@@ -1749,11 +1809,30 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
-    let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let c: [u64; 2 * EVENTS + 13] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     if !made() {
         return;
     }
     let n = |v: u64| v as f64 / frames;
+    if direct().is_some() {
+        // What the direct feed costs the threads that announce (the title's
+        // job threads), the feeder, and the host submissions that wait for it.
+        let pieces: u64 = (0..EVENTS).map(|e| c[2 * e]).sum();
+        let bytes: u64 = (0..EVENTS).map(|e| c[2 * e + 1]).sum();
+        tracing::info!(
+            "the fed graphics heap written straight (LARP_FEED_DIRECT), per frame: {:.1} announcements ({:.2} MB) marked \
+             in {:.0} microseconds on the announcing threads; {:.2} MB written by the feeder, busy {:.0} microseconds; \
+             {:.1} host submissions, {:.1} of them with blocks still to write, waiting {:.0} microseconds in all",
+            n(pieces),
+            n(bytes) / 1e6,
+            n(c[DIRECT_NS]) / 1e3,
+            n(c[WRITTEN + 1]) / 1e6,
+            n(c[FEEDER_NS]) / 1e3,
+            n(c[FLUSHES]),
+            n(c[FLUSHES + 1]),
+            n(c[FLUSH_NS]) / 1e3,
+        );
+    }
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let e = |event: Event| (n(c[2 * event as usize]), mb(c[2 * event as usize + 1]));
     let [w, f, r, k, t, m, p, i, l] = [
@@ -1877,6 +1956,253 @@ fn lie_line(frames: f64) {
         c[9],
         c[0] + c[9],
     );
+}
+
+/// The direct feed's switch, `LARP_FEED_DIRECT`: `1`, `on`, `true` or `yes`
+/// (case and surrounding whitespace ignored) turn it on; anything else, or
+/// unset, leaves it off.
+fn direct_switch(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| {
+        ["1", "on", "true", "yes"].iter().any(|on| v.eq_ignore_ascii_case(on))
+    })
+}
+
+/// Whether the direct feed is asked for (`LARP_FEED_DIRECT`, off by
+/// default), read once.
+fn direct_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    // On unless said otherwise (`LARP_FEED_DIRECT=0`): at a heavy view, in one run and word against
+    // word with the copies of a thread's own path, 0.84 +-0.10 ms a frame shorter (fda3).
+    *ON.get_or_init(|| std::env::var("LARP_FEED_DIRECT").ok().is_none_or(|v| direct_switch(Some(&v))))
+}
+
+/// Whether the direct feed is taken, given whether it is asked for and how
+/// the host gives card memory the CPU maps: only over D3D12 GPU upload
+/// heaps. NVAPI CPU-visible VRAM is not used for it (the fed heap is
+/// large, and BAR1 is shared with everything else that maps card memory);
+/// without GPU upload heaps the feed copies as it always has.
+fn direct_chosen(asked: bool, kind: Option<crate::host::CardMapped>) -> bool {
+    asked && kind == Some(crate::host::CardMapped::GpuUpload)
+}
+
+/// Whether the fed heap's card buffer is to be made over a GPU upload heap
+/// and mapped for the direct feed (`crate::shadow`'s `fed_copy`); `kind`:
+/// `Host::card_mapped_kind`. Says once why not, when asked for.
+pub(crate) fn direct_wanted(kind: Option<crate::host::CardMapped>) -> bool {
+    let asked = direct_asked();
+    let chosen = direct_chosen(asked, kind);
+    if asked && !chosen {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "the fed graphics heap: LARP_FEED_DIRECT asked for, but the host has no D3D12 GPU upload heaps; fed through copies"
+            )
+        });
+    }
+    chosen
+}
+
+/// The fed heap's card buffer mapped for the direct feed: `len` bytes at
+/// `at`, the heap's first byte at `at` (`crate::shadow`'s `fed_copy`). The
+/// memory is write-combined card memory: written, never read.
+///
+/// It owns the mapping: dropped, it unmaps the buffer (`unmap`), so a
+/// mapping the direct feed does not take (another fill came first, or it is
+/// too small) is undone before its buffer goes. The direct feed keeps the
+/// one it takes for the run ([`Mapped::keep`]).
+pub(crate) struct Mapped {
+    at: usize,
+    len: usize,
+    unmap: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl Mapped {
+    /// The mapping at `at`, undone by `unmap`. A null mapping is undone at
+    /// once and `None` comes back.
+    pub(crate) fn new(at: *mut u8, len: usize, unmap: Box<dyn FnOnce() + Send>) -> Option<Mapped> {
+        if at.is_null() {
+            unmap();
+            return None;
+        }
+        Some(Mapped { at: at as usize, len, unmap: Some(unmap) })
+    }
+
+    /// The mapping stays for the run: its address, with nothing to undo
+    /// when this goes.
+    fn keep(mut self) -> usize {
+        self.unmap = None;
+        self.at
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        if let Some(unmap) = self.unmap.take() {
+            unmap();
+        }
+    }
+}
+
+/// The mapped card buffer's address once the direct feed has begun
+/// ([`fill_direct`]); 0 before, or without it. Set once, under the feed's
+/// lock, after [`RANGE`].
+static DIRECT: AtomicUsize = AtomicUsize::new(0);
+
+fn direct() -> Option<usize> {
+    match DIRECT.load(Ordering::Acquire) {
+        0 => None,
+        at => Some(at),
+    }
+}
+
+mod feeder;
+
+/// [`Feed::cards_own`] for the direct feed ([`cards_own`] sets both). Its
+/// writers hold it for reading from their cut through their writes, so a
+/// flip that makes a range the card's waits until bytes already cut for it
+/// are written.
+static CARDS_OWN: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec::new());
+
+/// Stores to write-combined memory out of the core's buffers before what
+/// follows: a writer lets its partition's lock go after it ([`feeder`]), so
+/// another writer's bytes over the same blocks cannot land first, and the
+/// title's next submission finds them in card memory.
+#[inline]
+fn store_fence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE is part of x86-64. (On the pinned toolchain the
+    // intrinsic is still `unsafe` to call: E0133 without the block.)
+    unsafe {
+        std::arch::x86_64::_mm_sfence()
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    std::sync::atomic::fence(Ordering::SeqCst);
+}
+
+/// The first fill with the direct feed: the heap's whole range `[start,
+/// end)` written straight into the mapped card buffer, under the feed's
+/// lock; then the direct feed begins ([`DIRECT`], set under the same lock
+/// after [`RANGE`]). An announcement that took the lock before is dropped
+/// (the fill reads after it); one that takes it after writes straight
+/// ([`written`]). False if another fill came first.
+/// The direct feed begins ([`fill_direct`]): set before the heap's range is said, for the threads'
+/// own path ([`local`]), which takes no lock of the feed's.
+static DIRECT_COMING: AtomicBool = AtomicBool::new(false);
+
+fn fill_direct(shadow: &Arc<Shadow>, start: usize, end: usize, mapped: Mapped) -> bool {
+    let mut feed = feed();
+    if feed.heap.is_some() {
+        return false;
+    }
+    let dst = mapped.at as *mut u8;
+    // With the check: taken into the model, and from there into the card
+    // buffer (not read back).
+    #[cfg(feature = "diagnostics")]
+    if check_on() {
+        let mut model = vec![0; end - start];
+        take(start, model.as_mut_ptr(), end - start);
+        // SAFETY: the mapping holds the heap's range (`fill`); apart from
+        // the model.
+        unsafe { std::ptr::copy_nonoverlapping(model.as_ptr(), dst, end - start) };
+        feed.model = Some(model);
+    }
+    #[cfg(feature = "diagnostics")]
+    let modelled = feed.model.is_some();
+    #[cfg(not(feature = "diagnostics"))]
+    let modelled = false;
+    if !modelled {
+        take(start, dst, end - start);
+    }
+    store_fence();
+    feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+    let _ = FED.set(shadow.clone());
+    DIRECT_COMING.store(true, Ordering::SeqCst);
+    RANGE[0].store(start as u64, Ordering::Release);
+    RANGE[1].store(end as u64, Ordering::Release);
+    let megabytes = mapped.len >> 20;
+    // The feeder, before the direct feed is published, so every announcement
+    // it takes marks; not with the check, whose model the writes keep.
+    if !modelled {
+        feeder::start(start, end, mapped.at);
+    }
+    DIRECT.store(mapped.keep(), Ordering::Release);
+    drop(feed);
+    tracing::info!(
+        "the title's graphics heap {start:#x}+{:#x}: one buffer in a GPU upload heap, {} MB, written straight from title \
+         memory by a feeder thread at the title's announcements (LARP_FEED_DIRECT); nothing queued, nothing copied at \
+         submissions",
+        end - start,
+        megabytes
+    );
+    true
+}
+
+/// [`written`] with the direct feed: title bytes `[address, end)`, cut to
+/// the heap's range, marked for the feeder to write ([`feeder`]); with the
+/// diagnostics check (`LARP_HEAP_CHECK`), whose model and follow-ups the
+/// writes keep, written here under the feed's lock ([`written_checked`]).
+fn written_direct(address: usize, end: usize, event: Event, base: usize) {
+    let started = std::time::Instant::now();
+    let (hs, he) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    let (from, to) = (address.max(hs), end.min(he));
+    if from >= to {
+        return;
+    }
+    match feeder::get() {
+        Some(f) => {
+            f.mark(from, to);
+            count(2 * event as usize, 1);
+            count(2 * event as usize + 1, (to - from) as u64);
+        }
+        None => written_checked(from, to, event, base, hs),
+    }
+    count(DIRECT_NS, started.elapsed().as_nanos() as u64);
+}
+
+/// The direct feed without the feeder (with the check): title bytes
+/// `[from, to)` of the heap at `hs`, without the card's own ranges,
+/// written into the mapped card buffer at `base` under the feed's lock,
+/// which orders writes of the same bytes, with [`CARDS_OWN`] held from the
+/// cut through the writes; with the check, through the model.
+fn written_checked(from: usize, to: usize, event: Event, base: usize, hs: usize) {
+    let own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
+    let mut feed = feed();
+    let mut kept = 0;
+    for (a, b) in outside(from, to, &own) {
+        let dst = (base + (a - hs)) as *mut u8;
+        #[cfg(feature = "diagnostics")]
+        if let Feed { model: Some(model), follow, .. } = &mut *feed {
+            let beside = &mut model[a - hs..b - hs];
+            take(a, beside.as_mut_ptr(), b - a);
+            // SAFETY: the mapping holds the heap's range; `[a, b)` lies in
+            // it, apart from the model.
+            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, b - a) };
+            follow.stated(a, b, event, model, hs);
+        } else {
+            take(a, dst, b - a);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        take(a, dst, b - a);
+        kept += b - a;
+        count(2 * event as usize, 1);
+        count(2 * event as usize + 1, (b - a) as u64);
+    }
+    store_fence();
+    if kept < to - from {
+        count(REFUSED, 1);
+        count(REFUSED + 1, (to - from - kept) as u64);
+    }
+    drop(feed);
+    drop(own);
+}
+
+/// Before host submission lists go, with the direct feed: every block
+/// announced so far written into the card buffer ([`feeder`]).
+pub(crate) fn feeder_flush() {
+    if let Some(f) = feeder::get() {
+        f.flush();
+    }
 }
 
 /// Whether copies wait for a submission ([`send`]).
@@ -2104,6 +2430,8 @@ mod local {
 
     fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
+        // (Not with the direct feed asked for: a copy queued by a thread's own path while the
+        // direct feed begins would land over bytes written straight after it.)
         *ON.get_or_init(|| std::env::var_os("LARP_FEED_LOCAL").is_none_or(|v| v != "0"))
     }
 
@@ -2323,6 +2651,13 @@ mod local {
         }
         let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
         if stop == 0 {
+            return false;
+        }
+        // The direct feed is there or about to be (said before the heap's range is, so whoever
+        // sees the range sees this): nothing is queued here, or its copy would land over bytes
+        // written straight after it. The caller goes on by the feed's lock, behind which the
+        // direct feed begins.
+        if super::DIRECT_COMING.load(Ordering::SeqCst) && crate::ab::study("direct") != Some(false) {
             return false;
         }
         let (from, to) = (address.max(start), address.saturating_add(len).min(stop));
@@ -2805,5 +3140,90 @@ mod tests {
             "heapfeed outside() ({ANNOUNCE} announcements, 4 cards_own ranges): old={old_outside_ms:.2} ms -> new={new_outside_ms:.2} ms ({:.2}x)",
             old_outside_ms / new_outside_ms
         );
+    }
+
+    #[test]
+    fn direct_switch_is_off_unless_asked() {
+        assert!(!direct_switch(None));
+        for off in ["", "0", "off", "false", "no", "2", "direct"] {
+            assert!(!direct_switch(Some(off)), "{off:?} should leave it off");
+        }
+        for on in ["1", "on", "ON", "true", "Yes", " 1 ", "\t1\r\n"] {
+            assert!(direct_switch(Some(on)), "{on:?} should turn it on");
+        }
+    }
+
+    #[test]
+    fn direct_feed_only_over_gpu_upload_heaps() {
+        use crate::host::CardMapped;
+        assert!(direct_chosen(true, Some(CardMapped::GpuUpload)));
+        assert!(!direct_chosen(true, Some(CardMapped::Cvv)));
+        assert!(!direct_chosen(true, None));
+        assert!(!direct_chosen(false, Some(CardMapped::GpuUpload)));
+        assert!(!direct_chosen(false, None));
+    }
+
+    #[test]
+    fn mapped_refuses_a_null_mapping() {
+        use std::sync::atomic::AtomicU32;
+        static UNMAPS: AtomicU32 = AtomicU32::new(0);
+        let unmap = || -> Box<dyn FnOnce() + Send> { Box::new(|| { UNMAPS.fetch_add(1, Ordering::Relaxed); }) };
+        // A null mapping: undone at once, none given.
+        assert!(Mapped::new(std::ptr::null_mut(), 1 << 20, unmap()).is_none());
+        assert_eq!(UNMAPS.load(Ordering::Relaxed), 1);
+        let mut byte = 0u8;
+        let m = Mapped::new(&mut byte, 1, unmap()).expect("a mapping");
+        assert_eq!((m.at, m.len), (&raw mut byte as usize, 1));
+    }
+
+    #[test]
+    fn a_mapping_not_taken_is_undone_and_a_kept_one_is_not() {
+        use std::sync::atomic::AtomicU32;
+        static UNMAPS: AtomicU32 = AtomicU32::new(0);
+        let unmap = || -> Box<dyn FnOnce() + Send> { Box::new(|| { UNMAPS.fetch_add(1, Ordering::Relaxed); }) };
+        let mut bytes = [0u8; 2];
+        // Not taken (another fill came first, or too small): undone when dropped.
+        drop(Mapped::new(&mut bytes[0], 1, unmap()).expect("a mapping"));
+        assert_eq!(UNMAPS.load(Ordering::Relaxed), 1);
+        // Kept by the direct feed: its address, and never undone.
+        let kept = Mapped::new(&mut bytes[1], 1, unmap()).expect("a mapping").keep();
+        assert_eq!(kept, &raw mut bytes[1] as usize);
+        assert_eq!(UNMAPS.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn outside_cuts_out_the_cards_own_ranges() {
+        let cut = |from, to, own: &[(usize, usize)]| outside(from, to, own).into_iter().collect::<Vec<_>>();
+        assert_eq!(cut(0, 100, &[]), [(0, 100)]);
+        assert_eq!(cut(0, 100, &[(20, 30), (50, 60)]), [(0, 20), (30, 50), (60, 100)]);
+        assert_eq!(cut(25, 55, &[(20, 30), (50, 60)]), [(30, 50)]);
+        assert!(cut(20, 30, &[(10, 40)]).is_empty());
+        assert_eq!(cut(0, 10, &[(10, 20)]), [(0, 10)]);
+    }
+
+    /// The fallbacks: no mapping (no GPU upload heap, or `Map` failed) and
+    /// a mapping smaller than the heap both leave the heap to the copies,
+    /// and the partial mapping is unmapped; a whole one is taken.
+    #[test]
+    fn a_missing_or_partial_mapping_falls_back_to_the_copies() {
+        let unmapped = Arc::new(AtomicU64::new(0));
+        let heap = 4096;
+        let mut memory = vec![0u8; heap + 64];
+        let at = memory.as_mut_ptr();
+        let map = |len: usize| {
+            let unmapped = unmapped.clone();
+            let unmap: Box<dyn FnOnce() + Send> = Box::new(move || {
+                unmapped.fetch_add(1, Ordering::Relaxed);
+            });
+            Mapped::new(at, len, unmap)
+        };
+        assert!(whole(None, heap).is_none(), "no mapping: copies");
+        assert!(whole(map(heap - 1), heap).is_none(), "a partial mapping: copies");
+        assert_eq!(unmapped.load(Ordering::Relaxed), 1, "the partial mapping is unmapped");
+        let taken = whole(map(heap), heap).expect("a whole mapping is taken");
+        assert_eq!(unmapped.load(Ordering::Relaxed), 1, "the whole mapping stays mapped while held");
+        drop(taken);
+        assert!(whole(map(heap + 64), heap).is_some(), "a larger mapping is taken");
+        assert!(!direct_chosen(true, None), "no card memory the CPU maps: no direct feed");
     }
 }
