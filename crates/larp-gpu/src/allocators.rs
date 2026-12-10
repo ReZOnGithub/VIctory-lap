@@ -107,6 +107,13 @@ static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()])
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
+    // What a relay still holds written is made first (`crate::relay`): a list's `Close` is
+    // written down like its other calls and comes back at once, so a list whose lease is back
+    // may still be recording on the relay's thread, and resetting its allocator then fails
+    // ("a command allocator did not reset", which ends the run: seen once in some sixty runs
+    // after the relay's reader took its calls in batches). Making `Close` wait for the relay
+    // instead cost 0.80 +-0.11 ms a frame at a heavy view (ends1).
+    crate::relay::settle_others();
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {

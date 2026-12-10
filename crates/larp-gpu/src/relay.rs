@@ -764,6 +764,17 @@ pub(crate) fn settle_all() {
     }
 }
 
+/// As [`settle_all`], from a thread that may be a relay's own (which cannot wait for itself: what
+/// it has not made yet it is about to make).
+pub(crate) fn settle_others() {
+    let me = std::thread::current().id();
+    for relay in ALL.iter().filter_map(|r| r.get().copied().flatten()) {
+        if relay.thread.get().is_none_or(|t| t.id() != me) {
+            relay.drain();
+        }
+    }
+}
+
 /// The host list `list7` as the layer holds it: behind a proxy, unless the relay is off.
 pub(crate) fn wrap(list: ID3D12GraphicsCommandList, list7: ID3D12GraphicsCommandList7) -> (ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7) {
     if !on() {
