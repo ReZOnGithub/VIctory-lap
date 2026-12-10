@@ -151,6 +151,12 @@ fn long_us() -> i64 {
     *LONG.get_or_init(|| std::env::var("LARP_STUDY_LONG_US").ok().and_then(|v| v.parse().ok()).unwrap_or(9_000))
 }
 
+thread_local! {
+    /// The priority a phase left this thread at (`i32::MIN`: none, it is at its own) and the
+    /// thread's own priority from before the first.
+    static LIFTED: std::cell::Cell<(i32, i32)> = const { std::cell::Cell::new((i32::MIN, 0)) };
+}
+
 /// A task that took this long last time has its thread's priority raised while it runs.
 const LIFT_US: u32 = 8_000;
 
@@ -174,16 +180,42 @@ extern "system" fn ran(phase: usize, from: usize) -> u64 {
     // Every phase's thread goes ahead of the title's update threads while it runs it (study
     // "priority": only the long tasks' threads, and those two steps up, while the word is clear).
     let lifted_to = if study("priority") == Some(false) { lifted.then_some(2) } else { ordered().then_some(TASK_PRIORITY) };
-    let before = if let Some(to) = lifted_to {
-        // SAFETY: plain calls on the current thread's pseudo handle.
-        unsafe {
-            let thread = GetCurrentThread();
-            let before = GetThreadPriority(thread);
-            SetThreadPriority(thread, to);
-            before
+    // The priority stays where a phase put it until a phase wants another: these threads run
+    // phases and wait for the next, and setting it at each phase's start and end cost the
+    // recording threads 15 ms of processor time a frame in the kernel (NtSetInformationThread,
+    // 5.5 % of their time in a heavy scene's profile). Study "sticky": per phase while clear.
+    let sticky = study("sticky") != Some(false);
+    let before = match lifted_to {
+        Some(to) if sticky => {
+            if LIFTED.get().0 != to {
+                // SAFETY: plain calls on the current thread's pseudo handle.
+                unsafe {
+                    let thread = GetCurrentThread();
+                    let before = if LIFTED.get().0 == i32::MIN { GetThreadPriority(thread) } else { LIFTED.get().1 };
+                    SetThreadPriority(thread, to);
+                    LIFTED.set((to, before));
+                }
+            }
+            0
         }
-    } else {
-        0
+        Some(to) => {
+            // SAFETY: plain calls on the current thread's pseudo handle.
+            unsafe {
+                let thread = GetCurrentThread();
+                let before = if LIFTED.get().0 == i32::MIN { GetThreadPriority(thread) } else { LIFTED.get().1 };
+                LIFTED.set((i32::MIN, before));
+                SetThreadPriority(thread, to);
+                before
+            }
+        }
+        None => {
+            if LIFTED.get().0 != i32::MIN {
+                // SAFETY: as above.
+                unsafe { SetThreadPriority(GetCurrentThread(), LIFTED.get().1) };
+                LIFTED.set((i32::MIN, 0));
+            }
+            0
+        }
     };
 
     // The frame's longest task leaves the heap buffer views pass to another thread's bind.
@@ -199,7 +231,7 @@ extern "system" fn ran(phase: usize, from: usize) -> u64 {
         larp_gpu::long_task(0, false);
         larp_gpu::heap_pass_later(false);
     }
-    if lifted_to.is_some() {
+    if lifted_to.is_some() && !sticky {
         // SAFETY: as above.
         unsafe { SetThreadPriority(GetCurrentThread(), before) };
     }
