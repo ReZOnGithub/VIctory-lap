@@ -471,6 +471,18 @@ type PlainOf = unsafe extern "system" fn(*mut Proxy, u64, u64, u64, u64, u64, u6
 /// The looks a relay's thread takes for a call before it sleeps.
 const IDLE_SPINS: u32 = 3000;
 
+/// Calls are made in batches: the reader looks for the next call for a few microseconds only
+/// ([`BATCH_SPINS`]) before it sleeps, and the writer wakes it when [`BATCH`] words stand written
+/// or the task ends. Looking without sleep through a task cost the two readers 5.8 ms of
+/// processor time a frame at a heavy view, on a machine whose frame is bound by processor
+/// throughput. Study "relaybatch": the old way while the word is clear.
+const BATCH_SPINS: u32 = 200;
+const BATCH: u64 = 512;
+
+fn batched() -> bool {
+    crate::ab::study("relaybatch") != Some(false)
+}
+
 /// The ring's words (1 MiB).
 const WORDS: u64 = 1 << 17;
 /// A record that only fills the ring to its end.
@@ -573,9 +585,14 @@ impl Relay {
 
     /// The record begun is the reader's.
     fn end(&self) {
-        self.written.0.store(self.writing.load(Ordering::Relaxed), Ordering::SeqCst);
+        let written = self.writing.load(Ordering::Relaxed);
+        self.written.0.store(written, Ordering::SeqCst);
         if self.asleep.load(Ordering::SeqCst) {
-            self.wake();
+            // The reader sleeps: woken once a batch of calls stands written ([`BATCH`]), not for
+            // each. Nothing waits for a single call: the task's end waits for all ([`drain`]).
+            if !batched() || written - self.made.0.load(Ordering::Acquire) >= BATCH {
+                self.wake();
+            }
         }
     }
 
@@ -636,7 +653,7 @@ impl Relay {
                 // It looks for calls without sleeping for a while (some 50 microseconds), then
                 // sleeps until the next one is written.
                 idle += 1;
-                if idle < IDLE_SPINS {
+                if idle < if batched() { BATCH_SPINS } else { IDLE_SPINS } {
                     std::hint::spin_loop();
                     continue;
                 }
