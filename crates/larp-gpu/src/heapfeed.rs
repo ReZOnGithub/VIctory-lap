@@ -1821,7 +1821,7 @@ pub(crate) fn line(frames: f64) {
         let bytes: u64 = (0..EVENTS).map(|e| c[2 * e + 1]).sum();
         tracing::info!(
             "the fed graphics heap written straight (LARP_FEED_DIRECT), per frame: {:.1} announcements ({:.2} MB) marked \
-             in {:.0} microseconds on the announcing threads; {:.2} MB written by the feeder, busy {:.0} microseconds; \
+             in {:.0} microseconds on the announcing threads (timed with LARP_CARD_TIMES only); {:.2} MB written by the feeder, busy {:.0} microseconds; \
              {:.1} host submissions, {:.1} of them with blocks still to write, waiting {:.0} microseconds in all",
             n(pieces),
             n(bytes) / 1e6,
@@ -2142,7 +2142,9 @@ fn fill_direct(shadow: &Arc<Shadow>, start: usize, end: usize, mapped: Mapped) -
 /// diagnostics check (`LARP_HEAP_CHECK`), whose model and follow-ups the
 /// writes keep, written here under the feed's lock ([`written_checked`]).
 fn written_direct(address: usize, end: usize, event: Event, base: usize) {
-    let started = std::time::Instant::now();
+    // (Timed for the line of `LARP_CARD_TIMES` only: two clock reads at each of 8,000
+    // announcements a frame, on the update's job threads.)
+    let started = crate::cardzones::times().then(std::time::Instant::now);
     let (hs, he) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
     let (from, to) = (address.max(hs), end.min(he));
     if from >= to {
@@ -2156,7 +2158,9 @@ fn written_direct(address: usize, end: usize, event: Event, base: usize) {
         }
         None => written_checked(from, to, event, base, hs),
     }
-    count(DIRECT_NS, started.elapsed().as_nanos() as u64);
+    if let Some(started) = started {
+        count(DIRECT_NS, started.elapsed().as_nanos() as u64);
+    }
 }
 
 /// The direct feed without the feeder (with the check): title bytes
