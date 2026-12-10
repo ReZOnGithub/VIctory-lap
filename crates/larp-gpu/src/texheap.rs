@@ -57,6 +57,17 @@ unsafe extern "C" {
         how: *mut u32,
         saved: *mut u64,
     ) -> HRESULT;
+    fn larp_d3d12ma_texture2(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        desc: *const D3D12_RESOURCE_DESC,
+        layout: i32,
+        grow: i32,
+        texture: *mut *mut c_void,
+        bytes: *mut u64,
+        how: *mut u32,
+        saved: *mut u64,
+    ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
 }
@@ -158,6 +169,39 @@ pub(crate) fn texture(
         crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
     }
     crate::made::at("texture placed in a heap", bytes);
+    // SAFETY: a reference the call gave us.
+    Some(unsafe { ID3D12Resource::from_raw(texture) })
+}
+
+/// A texture of a title object (`crate::resource` `host_texture`) placed in a piece of a heap as
+/// [`texture`] places them, made in the enhanced layout `layout` with no clear value and no
+/// castable formats: not for targets. A committed texture of its own waited for the kernel's
+/// allocation, 0.5 ms each, ~2 a frame while the title streams (run toa2), on the thread of the
+/// texture's first use.
+pub(crate) fn texture_in_layout(host: &crate::host::Host, desc: *const D3D12_RESOURCE_DESC, layout: i32) -> Option<ID3D12Resource> {
+    let allocator = allocator(host)?;
+    let device = host.device10()?;
+    let mut texture = std::ptr::null_mut();
+    let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+    let grow = crate::cardmem::may_grow(BLOCK);
+    // SAFETY: as in `texture`, with the device's newer interface.
+    let made = unsafe {
+        larp_d3d12ma_texture2(allocator.0, device.as_raw(), desc, layout, grow.into(), &mut texture, &mut bytes, &mut how, &mut saved)
+    };
+    if made.is_err() || texture.is_null() {
+        return None;
+    }
+    match how & 3 {
+        1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
+        2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
+        _ => {}
+    }
+    crate::cardmem::add(crate::cardmem::PLACED, 1);
+    if how & 4 != 0 {
+        crate::cardmem::add(crate::cardmem::PLACED_SMALL, 1);
+        crate::cardmem::add(crate::cardmem::PLACED_SMALL_SAVED, saved);
+    }
+    crate::made::at("title texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
     Some(unsafe { ID3D12Resource::from_raw(texture) })
 }

@@ -2453,6 +2453,18 @@ fn host_texture(
                 }
             }
         }
+        // A texture the title fills itself (no target, depth or unordered access) and casts to no
+        // other format: placed in a piece of a heap of ours (`crate::texheap`), not committed.
+        // Study "texobjheap": committed while the word is clear.
+        if casts.is_empty()
+            && plain.Flags.0 & 0x7 == 0
+            && crate::ab::study("texobjheap") != Some(false)
+            && texobj_heap_on()
+            && let Some(t) = crate::texheap::texture_in_layout(host, &plain, state as i32)
+        {
+            pooled.set(true);
+            return Ok(Some(t));
+        }
         let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
         // SAFETY: a description of the host's layout, a clear value of the
         // same (format, then color or depth and stencil), the formats as
@@ -2505,6 +2517,13 @@ fn host_texture(
             None
         }
     }
+}
+
+/// Whether title texture objects are placed in heaps of ours (`LARP_TEXTURE_OBJECT_HEAPS`, on
+/// unless `0`; [`host_texture`]).
+fn texobj_heap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_TEXTURE_OBJECT_HEAPS").is_none_or(|v| v != "0"))
 }
 
 /// A texture's console memory and description; `None` for buffers and for

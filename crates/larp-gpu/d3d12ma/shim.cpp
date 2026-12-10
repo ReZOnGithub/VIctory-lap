@@ -172,6 +172,87 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     return place(heaps, device, &desc, &whole, false, state, grow, texture, how);
 }
 
+// As `larp_d3d12ma_texture`, for a texture of the title's own objects: made with
+// `ID3D12Device10::CreatePlacedResource2` in the layout `layout` (the title's barriers name its
+// layouts), with no clear value and no castable formats. Not for targets (the pools' heaps for
+// those take only targets, and a target placed so would need its contents initialised).
+static HRESULT place2(Heaps* heaps, ID3D12Device10* device, const D3D12_RESOURCE_DESC1* desc,
+                      const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, D3D12_BARRIER_LAYOUT layout, BOOL grow,
+                      ID3D12Resource** texture, UINT32* how) {
+    *texture = nullptr;
+    *how = 0;
+    D3D12MA::Allocation* piece = nullptr;
+    HRESULT hr;
+    if (info->SizeInBytes > heaps->block) {
+        D3D12MA::ALLOCATION_DESC own = {};
+        own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
+        own.ExtraHeapFlags = holds(0);
+        own.Flags = D3D12MA::ALLOCATION_FLAG_COMMITTED;
+        hr = heaps->allocator->AllocateMemory(&own, info, &piece);
+        *how = 2;
+    } else {
+        D3D12MA::ALLOCATION_DESC in = {};
+        in.CustomPool = heaps->pools[on_small ? 2 : 0];
+        in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+        hr = heaps->allocator->AllocateMemory(&in, info, &piece);
+        if (FAILED(hr) && !grow) {
+            in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
+            hr = heaps->allocator->AllocateMemory(&in, info, &piece);
+            *how = 1;
+        }
+    }
+    if (FAILED(hr)) return hr;
+    hr = device->CreatePlacedResource2(piece->GetHeap(), piece->GetOffset(), desc, layout, nullptr, 0, nullptr,
+                                       IID_PPV_ARGS(texture));
+    if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
+    piece->Release();
+    if (FAILED(hr) && *texture) {
+        (*texture)->Release();
+        *texture = nullptr;
+    }
+    return hr;
+}
+
+extern "C" HRESULT larp_d3d12ma_texture2(Heaps* heaps, ID3D12Device10* device, const D3D12_RESOURCE_DESC* asked,
+                                            D3D12_BARRIER_LAYOUT layout, BOOL grow, ID3D12Resource** texture,
+                                            UINT64* bytes, UINT32* how, UINT64* saved) {
+    *texture = nullptr;
+    *how = 0;
+    *saved = 0;
+    if (asked->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) return E_INVALIDARG;
+    D3D12_RESOURCE_DESC desc = *asked;
+    const D3D12_RESOURCE_ALLOCATION_INFO whole = allocation_info(device, &desc);
+    if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
+    D3D12_RESOURCE_ALLOCATION_INFO info = whole;
+    auto with = [](const D3D12_RESOURCE_DESC& d) {
+        D3D12_RESOURCE_DESC1 d1 = {};
+        d1.Dimension = d.Dimension;
+        d1.Alignment = d.Alignment;
+        d1.Width = d.Width;
+        d1.Height = d.Height;
+        d1.DepthOrArraySize = d.DepthOrArraySize;
+        d1.MipLevels = d.MipLevels;
+        d1.Format = d.Format;
+        d1.SampleDesc = d.SampleDesc;
+        d1.Layout = d.Layout;
+        d1.Flags = d.Flags;
+        return d1;
+    };
+    if (on_4k(device, &desc, &info)) {
+        *bytes = info.SizeInBytes;
+        const D3D12_RESOURCE_DESC1 d1 = with(desc);
+        if (SUCCEEDED(place2(heaps, device, &d1, &info, true, layout, grow, texture, how))) {
+            *how += 4;
+            *saved = whole.SizeInBytes - info.SizeInBytes;
+            return S_OK;
+        }
+        desc.Alignment = 0;
+    }
+    *bytes = whole.SizeInBytes;
+    const D3D12_RESOURCE_DESC1 d1 = with(desc);
+    return place2(heaps, device, &d1, &whole, false, layout, grow, texture, how);
+}
+
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
 // allocator's own counts; no pass over its heaps).
 extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
