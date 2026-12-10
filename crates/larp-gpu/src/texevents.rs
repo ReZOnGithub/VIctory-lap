@@ -491,6 +491,79 @@ static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
 
+/// Mip handles' textures are made ahead of the threads that need them.
+///
+/// A handle's texture was made by whoever needed it first: the drain of the submission that
+/// uploads its levels, on the submitting thread, or a bind's slot on a recording thread. Making a
+/// texture waits for the driver and the card's paging: in play, the frames of 80 ms and more while
+/// the player moves had the submitting thread stand 15 ms a frame in exactly that. The texture is
+/// described when the title opens the change that streams the levels in ([`Hosted::for_handle`]),
+/// well before their bytes have been read from the disk: from then a thread of ours makes it
+/// ([`ahead`]), and the drain finds it made. A thread that needs it before that makes it itself or
+/// waits for the making under way, as before (`Hosted::made` is made once).
+///
+/// Off: `LARP_TEXTURES_AHEAD=0`.
+static AHEAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Hosted>>>>> = OnceLock::new();
+
+thread_local! {
+    /// The calling thread is the maker ahead.
+    static AHEAD_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Since the log's last line: handed to the maker; made by it, its microseconds; made by a thread
+/// that needed one first, their microseconds, the longest.
+static AHEAD_COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Hands `hosted` to the maker ahead.
+fn ahead(hosted: &Arc<Hosted>) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("LARP_TEXTURES_AHEAD").is_none_or(|v| v != "0"))
+        || crate::ab::study("texahead") == Some(false)
+    {
+        return;
+    }
+    let sender = AHEAD.get_or_init(|| {
+        let (sender, asked) = std::sync::mpsc::channel::<Arc<Hosted>>();
+        let made = std::thread::Builder::new().name("larp-textures-ahead".into()).spawn(move || {
+            AHEAD_THREAD.set(true);
+            for hosted in asked {
+                // (Let go since by everyone else: nobody will need it.)
+                if Arc::strong_count(&hosted) > 1 {
+                    let _ = hosted.texture(Maker::Thread);
+                }
+            }
+        });
+        match made {
+            Ok(_) => Some(Mutex::new(sender)),
+            Err(e) => {
+                tracing::warn!(error = %e, "mip handles' textures: no thread to make them ahead; made where first needed");
+                None
+            }
+        }
+    });
+    if let Some(sender) = sender {
+        AHEAD_COUNTS[0].fetch_add(1, Relaxed);
+        let _ = sender.lock().unwrap_or_else(|e| e.into_inner()).send(hosted.clone());
+    }
+}
+
+/// The log's line of the textures made ahead and not (none made: no line).
+pub(crate) fn ahead_line(frames: f64) {
+    let c: [u64; 6] = std::array::from_fn(|i| AHEAD_COUNTS[i].swap(0, Relaxed));
+    if c[1] == 0 && c[3] == 0 {
+        return;
+    }
+    tracing::info!(
+        "host textures of placements and mip handles, per frame: {:.2} handed to the maker ahead, which made {:.2} ({:.2} ms a          frame of its own time); {:.2} made by the thread that first needed one ({:.2} ms a frame, {:.1} ms the longest)",
+        c[0] as f64 / frames,
+        c[1] as f64 / frames,
+        c[2] as f64 / 1e3 / frames,
+        c[3] as f64 / frames,
+        c[4] as f64 / 1e3 / frames,
+        c[5] as f64 / 1e3,
+    );
+}
+
 /// Who needed a registry texture first and so made it.
 #[derive(Clone, Copy)]
 pub(crate) enum Maker {
@@ -528,7 +601,7 @@ impl Hosted {
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
     /// not made yet. `None`: the description is no texture's.
     pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
-        Hosted::make(shape, MIP_HANDLE).map(Arc::new)
+        Hosted::make(shape, MIP_HANDLE).map(Arc::new).inspect(ahead)
     }
 
     /// For a loaded handle's texture of `shape` (`crate::mips`): as
@@ -538,7 +611,7 @@ impl Hosted {
     pub(crate) fn for_loaded(shape: &Shape) -> Option<Arc<Hosted>> {
         let mut hosted = Hosted::make(shape, MIP_HANDLE)?;
         hosted.rest = D3D12_RESOURCE_STATES(SHADER_READ.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
-        Some(Arc::new(hosted))
+        Some(Arc::new(hosted)).inspect(ahead)
     }
 
     /// The state each drain leaves it in ([`Hosted::rest`]).
@@ -576,7 +649,18 @@ impl Hosted {
             .get_or_init(|| {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
                 let host = crate::host::host()?;
-                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
+                let began = std::time::Instant::now();
+                let made = crate::resource::placed_host_texture(&self.title);
+                // By whom and how long: the maker ahead, or a thread of the frame's that needed it
+                // first ([`AHEAD_COUNTS`]).
+                let us = began.elapsed().as_micros() as u64;
+                let at = if AHEAD_THREAD.get() { 1 } else { 3 };
+                AHEAD_COUNTS[at].fetch_add(1, Relaxed);
+                AHEAD_COUNTS[at + 1].fetch_add(us, Relaxed);
+                if at == 3 {
+                    AHEAD_COUNTS[5].fetch_max(us, Relaxed);
+                }
+                let Some(texture) = made else {
                     NOT_MADE.fetch_add(1, Relaxed);
                     return None;
                 };

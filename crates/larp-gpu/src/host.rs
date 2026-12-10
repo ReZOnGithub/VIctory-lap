@@ -15044,6 +15044,8 @@ impl Meter {
             // The layer's allocator makes no such changes: its own line.
             crate::pager::line(frames);
             crate::mips::line(frames);
+            crate::spares::line(frames);
+            crate::texevents::ahead_line(frames);
             crate::slotfree::line(frames);
             #[cfg(feature = "diagnostics")]
             crate::shows::line();
@@ -18185,6 +18187,26 @@ impl Host {
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
+        // One made ahead (`crate::spares`), or made here: the call waits for the card's paging.
+        let buffer = crate::spares::take(size).or_else(|| {
+            let began = std::time::Instant::now();
+            let buffer = self.uav_buffer_made(size);
+            crate::spares::made_by_asker(began.elapsed());
+            buffer
+        })?;
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        crate::hostmem::committed(pool, &heap, &buffer);
+        crate::residency::set_resource(&self.device, &buffer, crate::residency::Priority::Elevated);
+        note_buffer("unordered access", &buffer, size);
+        Some(buffer)
+    }
+
+    /// The making of [`Host::uav_buffer`]'s buffer: committed, zeroed, in the common state; not
+    /// counted in a pool, not named.
+    pub(crate) fn uav_buffer_made(&self, size: u64) -> Option<ID3D12Resource> {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
@@ -18216,11 +18238,7 @@ impl Host {
             )
         };
         match made {
-            Ok(()) => buffer.inspect(|b| {
-                crate::hostmem::committed(pool, &heap, b);
-                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
-                note_buffer("unordered access", b, size);
-            }),
+            Ok(()) => buffer,
             Err(e) => {
                 tracing::warn!(error = %e, size, "host buffers: no unordered-access buffer");
                 None
