@@ -8006,6 +8006,8 @@ impl Host {
     fn make_list(&self, open: bool) -> windows::core::Result<HostList> {
         let _zone = larp_tracy::zone!("host list made");
         let (lease, list) = if open {
+            // (The thread's relayed calls first: `crate::relay::settle_mine`.)
+            crate::relay::settle_mine();
             let (lease, list) = crate::allocators::create(crate::allocators::DIRECT, &self.device)?;
             (Some(lease), list)
         } else {

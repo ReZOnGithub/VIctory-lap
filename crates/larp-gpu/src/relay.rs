@@ -745,6 +745,19 @@ pub(crate) fn job(run: unsafe extern "system" fn(u64, u64, u64), a: u64, b: u64,
 }
 
 /// Everything written to every relay so far is done: for a reader of what their jobs leave.
+/// What the calling thread wrote down for its relay is made. Before a list is made on one of
+/// the thread's allocators: the list that recorded on it before must be closed by then, and its
+/// `Close` may still stand written (a list made meanwhile failed with E_INVALIDARG and its title
+/// list stayed without a host list: 12 to 16 of them at every start, 31 once calls were made in
+/// batches).
+pub(crate) fn settle_mine() {
+    let mine = MINE.get();
+    if !mine.is_null() {
+        // SAFETY: a relay is a static.
+        unsafe { (*mine).drain() };
+    }
+}
+
 pub(crate) fn settle_all() {
     for relay in ALL.iter().filter_map(|r| r.get().copied().flatten()) {
         relay.drain();
