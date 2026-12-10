@@ -17,12 +17,13 @@
 //! named in a list. With none of the size spare, the asker makes its own as
 //! before.
 //!
-//! What is kept: sizes that are whole multiples of 64 KiB (what the copies
-//! ask), [`MOST_SIZE`] at most; per size as many as were asked lately
+//! What is kept: any size asked, [`MOST_SIZE`] at most (the copies ask whole
+//! multiples of 64 KiB; a list's 256-byte budget words and the buffers a
+//! copy goes through ask others); per size as many as were asked lately
 //! ([`Size::rate`], decaying), [`DEEPEST`] at most; [`MOST_BYTES`] in all,
 //! and none are made while the card's memory in use is past four fifths of
 //! its budget. A size nobody asked for a while loses its spares, but for the
-//! small sizes ([`FLOOR_SIZE`] and under), of which [`FLOOR`] each stay made
+//! multiples of 64 KiB up to [`FLOOR_SIZE`], of which [`FLOOR`] each stay made
 //! whatever was asked: new scenery asks for dozens of buffers of many sizes
 //! in one frame, before any rate could say so (a run's first such frames: 119
 //! asked a frame, 56 of them there to take).
@@ -84,7 +85,7 @@ fn on() -> bool {
 /// A spare buffer of exactly `size` bytes, if one is kept. The ask is counted for the size either
 /// way, so that the maker keeps some.
 pub(crate) fn take(size: u64) -> Option<ID3D12Resource> {
-    if size == 0 || size % (64 << 10) != 0 || size > MOST_SIZE {
+    if size == 0 || size > MOST_SIZE {
         return None;
     }
     COUNTS[0].fetch_add(1, Relaxed);
@@ -112,12 +113,40 @@ pub(crate) fn take(size: u64) -> Option<ID3D12Resource> {
     taken
 }
 
-/// An asker made a buffer itself, in `took`.
-pub(crate) fn made_by_asker(took: Duration) {
+/// By the place that asked: the buffers it made itself since the log's last line (how many,
+/// their microseconds, their bytes).
+static ASKERS: Mutex<Option<HashMap<(&'static str, u32), [u64; 3]>>> = Mutex::new(None);
+
+/// The asker at `site` made a buffer of `size` bytes itself, in `took`.
+pub(crate) fn made_by_asker(took: Duration, site: &'static std::panic::Location<'static>, size: u64) {
     let us = took.as_micros() as u64;
     COUNTS[4].fetch_add(1, Relaxed);
     COUNTS[5].fetch_add(us, Relaxed);
     COUNTS[6].fetch_max(us, Relaxed);
+    let mut askers = ASKERS.lock().unwrap_or_else(|e| e.into_inner());
+    let row = askers.get_or_insert_with(HashMap::new).entry((site.file(), site.line())).or_default();
+    row[0] += 1;
+    row[1] += us;
+    row[2] += size;
+}
+
+/// Scratch chunks (`crate::host`'s lists' scratch memory) since the log's last line: made ahead
+/// by the maker; made by the list that needed one, their microseconds, the longest.
+static SCRATCH: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A scratch chunk was made: by the list that needed it, in `took`, or ahead (`None`).
+pub(crate) fn scratch_made(took: Option<Duration>) {
+    match took {
+        None => {
+            SCRATCH[0].fetch_add(1, Relaxed);
+        }
+        Some(took) => {
+            let us = took.as_micros() as u64;
+            SCRATCH[1].fetch_add(1, Relaxed);
+            SCRATCH[2].fetch_add(us, Relaxed);
+            SCRATCH[3].fetch_max(us, Relaxed);
+        }
+    }
 }
 
 /// The maker: every round, each size's spares are brought to what its rate asks, the neediest
@@ -137,6 +166,9 @@ fn run() {
         }
         std::thread::sleep(Duration::from_millis(2));
         let began = Instant::now();
+        if on() {
+            crate::host::scratch_ahead();
+        }
         let room = crate::cardmem::figures().is_none_or(|f| f.used <= f.budget / 5 * 4);
         let (mut make, gone): (Vec<(u64, usize)>, Vec<ID3D12Resource>) = {
             let mut all = SPARES.lock().unwrap_or_else(|e| e.into_inner());
@@ -146,7 +178,7 @@ fn run() {
             for (&size, s) in &mut all.sizes {
                 s.rate = s.rate * KEEPS + s.asked as f32;
                 s.asked = 0;
-                let floor = if size <= FLOOR_SIZE { FLOOR } else { 0 };
+                let floor = if size <= FLOOR_SIZE && size % (64 << 10) == 0 { FLOOR } else { 0 };
                 let want = match on() {
                     false => 0,
                     true if s.rate < 0.2 => floor,
@@ -161,7 +193,7 @@ fn run() {
                 }
             }
             all.bytes = bytes;
-            all.sizes.retain(|&size, s| size <= FLOOR_SIZE || s.rate >= 0.01 || !s.spare.is_empty());
+            all.sizes.retain(|&size, s| size <= FLOOR_SIZE && size % (64 << 10) == 0 || s.rate >= 0.01 || !s.spare.is_empty());
             (make, gone)
         };
         COUNTS[3].fetch_add(gone.len() as u64, Relaxed);
@@ -202,9 +234,32 @@ fn run() {
 /// The log's line: what was asked, taken and made since the last one (none asked: no line).
 pub(crate) fn line(frames: f64) {
     let c: [u64; 7] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+    let scratch: [u64; 4] = std::array::from_fn(|i| SCRATCH[i].swap(0, Relaxed));
+    if scratch[0] + scratch[1] > 0 {
+        tracing::info!(
+            "lists' scratch chunks since the last line: {} made ahead; {} made by the list that needed one ({:.1} ms in all, \
+             {:.1} ms the longest)",
+            scratch[0],
+            scratch[1],
+            scratch[2] as f64 / 1e3,
+            scratch[3] as f64 / 1e3
+        );
+    }
     if c[0] == 0 && c[4] == 0 {
         return;
     }
+    // The askers that made the most themselves, by their time.
+    let mut askers: Vec<((&str, u32), [u64; 3])> =
+        ASKERS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default().into_iter().collect();
+    askers.sort_by_key(|a| std::cmp::Reverse(a.1[1]));
+    let askers: Vec<String> = askers
+        .iter()
+        .take(5)
+        .map(|((file, line), r)| {
+            let file = file.rsplit(['/', '\\']).next().unwrap_or("?");
+            format!("{file}:{line} {} ({:.1} ms, {:.0} KiB each)", r[0], r[1] as f64 / 1e3, r[2] as f64 / r[0].max(1) as f64 / 1024.0)
+        })
+        .collect();
     let (sizes, kept, bytes) = SPARES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -212,12 +267,13 @@ pub(crate) fn line(frames: f64) {
         .map_or((0, 0, 0), |all| (all.sizes.len(), all.sizes.values().map(|s| s.spare.len()).sum::<usize>(), all.bytes));
     tracing::info!(
         "spare card buffers, per frame: {:.2} asked (of a size kept spare), {:.2} taken spare; the askers made {:.2} themselves \
-         ({:.2} ms a frame, {:.1} ms the longest); the maker made {:.2}, let go {:.2}; kept now {kept} of {sizes} sizes, {} MB",
+         ({:.2} ms a frame, {:.1} ms the longest: {}); the maker made {:.2}, let go {:.2}; kept now {kept} of {sizes} sizes, {} MB",
         c[0] as f64 / frames,
         c[1] as f64 / frames,
         c[4] as f64 / frames,
         c[5] as f64 / 1e3 / frames,
         c[6] as f64 / 1e3,
+        if askers.is_empty() { "none".to_owned() } else { askers.join(", ") },
         c[2] as f64 / frames,
         c[3] as f64 / frames,
         bytes >> 20

@@ -4353,6 +4353,14 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
+    let began = std::time::Instant::now();
+    let chunk = make_chunk(host, size);
+    crate::spares::scratch_made(Some(began.elapsed()));
+    chunk
+}
+
+/// A new scratch chunk of `size` bytes.
+fn make_chunk(host: &Host, size: u64) -> Option<Chunk> {
     let (buffer, data, card) = scratch_buffer(host, size)?;
     name(&buffer, || "list scratch".into());
     // SAFETY: a live buffer.
@@ -4365,6 +4373,27 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         gpu,
         card,
     })
+}
+
+/// The scratch chunks kept made beyond what lists gave back: this many of the two usual sizes.
+/// A list that needs a chunk when none of its size is kept makes one, and the making waits for
+/// the card's paging (`crate::spares`): in play's long frames, 9 ms a frame on recording threads.
+const SCRATCH_AHEAD: [(u64, usize); 2] = [(SCRATCH_FIRST, 24), (SCRATCH_CHUNK, 8)];
+
+/// Brings the kept scratch chunks up to [`SCRATCH_AHEAD`] (`crate::spares`' thread, every round).
+pub(crate) fn scratch_ahead() {
+    let Some(host) = HOST.get().and_then(|h| h.as_ref()) else { return };
+    for (size, floor) in SCRATCH_AHEAD {
+        for _ in 0..floor {
+            let kept = SPARE.lock().unwrap_or_else(|e| e.into_inner()).kept.iter().filter(|(_, s)| *s == size).count();
+            if kept >= floor {
+                break;
+            }
+            let Some(chunk) = make_chunk(host, size) else { return };
+            crate::spares::scratch_made(None);
+            give_chunks(vec![(chunk, size)]);
+        }
+    }
 }
 
 /// A list is done with `chunks` (it was reset after its submissions ran,
@@ -18188,10 +18217,11 @@ impl Host {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         // One made ahead (`crate::spares`), or made here: the call waits for the card's paging.
+        let site = std::panic::Location::caller();
         let buffer = crate::spares::take(size).or_else(|| {
             let began = std::time::Instant::now();
             let buffer = self.uav_buffer_made(size);
-            crate::spares::made_by_asker(began.elapsed());
+            crate::spares::made_by_asker(began.elapsed(), site, size);
             buffer
         })?;
         let heap = D3D12_HEAP_PROPERTIES {
