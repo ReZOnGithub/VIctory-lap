@@ -627,7 +627,22 @@ struct Sampler {
     /// with the first report: which thread runs what, millisecond by millisecond of a frame.
     line: Vec<(u64, u32, u32, u32, u32)>,
     line_out: Option<PathBuf>,
+    /// `LARP_PROFILE_STALLS=<ms>` beside `LARP_PROFILE_TIMELINE`: the timeline keeps the looks of
+    /// the frames that took this long or longer and of no others, for the whole run (at most
+    /// [`STALL_MOST`] looks), and the file grows with every report: what each followed thread did
+    /// in the frames that stutter, caught in play and not only in a run's first minute.
+    stalls: Option<u64>,
+    /// The looks of the frame now running, where it began and its number.
+    stall_rows: Vec<(u64, u32, u32, u32, u32)>,
+    stall_frame: (u64, u32),
+    /// Looks kept so far, frames kept, and whether the file has its first part.
+    stall_kept: (usize, u32, bool),
+    /// The frames kept since the last report: number, where it began, how long it took.
+    stall_frames: Vec<(u32, u64, u64)>,
 }
+
+/// See [`Sampler::stalls`].
+const STALL_MOST: usize = 4_000_000;
 
 const LINE_MOST: usize = 400_000;
 
@@ -678,6 +693,11 @@ impl Sampler {
             alone: FastMap::default(),
             line: Vec::new(),
             line_out: std::env::var_os("LARP_PROFILE_TIMELINE").map(PathBuf::from),
+            stalls: env_number("LARP_PROFILE_STALLS").map(|ms| (ms.max(1.0) * 1000.0) as u64),
+            stall_rows: Vec::new(),
+            stall_frame: (0, 0),
+            stall_kept: (0, 0, false),
+            stall_frames: Vec::new(),
         }
     }
 
@@ -729,7 +749,21 @@ impl Sampler {
             let cpu: u64 = self.tick_ran.iter().map(|r| r.2.min(weight)).sum();
             let busy = cpu as f64 / weight as f64;
             self.together[(busy.round() as usize).min(16)] += weight;
-            if self.line_out.is_some() && self.line.len() < LINE_MOST {
+            if let (Some(long), true) = (self.stalls, self.line_out.is_some()) {
+                let (at, frames) = (self.wall, self.presented as u32);
+                if frames != self.stall_frame.1 {
+                    // The frame that ended: kept if it was long, forgotten otherwise.
+                    if at - self.stall_frame.0 >= long && self.stall_kept.0 < STALL_MOST {
+                        self.stall_kept.0 += self.stall_rows.len();
+                        self.stall_kept.1 += 1;
+                        self.stall_frames.push((self.stall_frame.1, self.stall_frame.0, at - self.stall_frame.0));
+                        self.line.append(&mut self.stall_rows);
+                    }
+                    self.stall_rows.clear();
+                    self.stall_frame = (at, frames);
+                }
+                self.stall_rows.extend(self.tick_ran.iter().map(|&(thread, node, cpu)| (at, frames, thread, node, cpu.min(weight) as u32)));
+            } else if self.line_out.is_some() && self.line.len() < LINE_MOST {
                 let (at, frames) = (self.wall, self.presented as u32);
                 self.line.extend(self.tick_ran.iter().map(|&(thread, node, cpu)| (at, frames, thread, node, cpu.min(weight) as u32)));
             }
@@ -2752,7 +2786,10 @@ impl Sampler {
                     .collect(),
             });
         }
-        if let Some(out) = self.line_out.take() {
+        // The long frames' looks are added to the file report by report; the first looks of a
+        // run are written once.
+        let stalls = self.stalls.is_some();
+        if let Some(out) = if stalls { self.line_out.clone() } else { self.line_out.take() } {
             let mut t = String::new();
             for (i, thread) in self.threads.iter().enumerate() {
                 let _ = writeln!(t, "thread {i} {} {} {}", thread.id, thread.role.name(), if thread.name.is_empty() { name(starts[i]) } else { &thread.name });
@@ -2768,7 +2805,20 @@ impl Sampler {
                 }
                 let _ = writeln!(t, "{at} {frames} {thread} {cpu} {}", path.join(";"));
             }
-            let _ = std::fs::write(out, t);
+            if stalls {
+                use std::io::Write as _;
+                // A line per kept frame: "frame <number> <microseconds since the start> <microseconds long>".
+                for (number, began, long) in self.stall_frames.drain(..) {
+                    let _ = writeln!(t, "frame {number} {began} {long}");
+                }
+                let file = std::fs::OpenOptions::new().create(true).append(self.stall_kept.2).truncate(!self.stall_kept.2).write(true).open(out);
+                if let Ok(mut file) = file {
+                    let _ = file.write_all(t.as_bytes());
+                }
+                self.stall_kept.2 = true;
+            } else {
+                let _ = std::fs::write(out, t);
+            }
             self.line = Vec::new();
         }
         let total: u64 = self.together.iter().sum();

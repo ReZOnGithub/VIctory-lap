@@ -507,9 +507,66 @@ struct Mips {
 
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
+#[track_caller]
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
+    let site = std::panic::Location::caller();
+    let asked = std::time::Instant::now();
     let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Mips::default))
+    let got = std::time::Instant::now();
+    let out = f(g.get_or_insert_with(Mips::default));
+    drop(g);
+    let (waited, held) = (got - asked, got.elapsed());
+    if waited >= LONG || held >= LONG {
+        long_lock(site, waited, held);
+    }
+    out
+}
+
+/// A wait for the handles' lock or a hold of it of this long is counted by the place that took
+/// it ([`long_lock`]) and said in the log's line: the submitting thread takes the lock twice a
+/// submission, and stands for as long as a streaming thread holds it.
+const LONG: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// By the line of this file that took the lock: (waits, their microseconds, the longest; holds,
+/// their microseconds, the longest), since the log's line last said them.
+static LONG_LOCKS: Mutex<BTreeMap<u32, [u64; 6]>> = Mutex::new(BTreeMap::new());
+
+#[cold]
+fn long_lock(site: &std::panic::Location<'_>, waited: std::time::Duration, held: std::time::Duration) {
+    let mut all = LONG_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    let row = all.entry(site.line()).or_default();
+    for (at, time) in [(0, waited), (3, held)] {
+        if time >= LONG {
+            let us = time.as_micros() as u64;
+            row[at] += 1;
+            row[at + 1] += us;
+            row[at + 2] = row[at + 2].max(us);
+        }
+    }
+}
+
+/// The long waits and holds of the handles' lock since the last call, as a log line (none: no
+/// line).
+fn long_locks_line() {
+    let all = std::mem::take(&mut *LONG_LOCKS.lock().unwrap_or_else(|e| e.into_inner()));
+    if all.is_empty() {
+        return;
+    }
+    let ms = |us: u64| us as f64 / 1e3;
+    let said: Vec<String> = all
+        .iter()
+        .map(|(line, r)| {
+            let mut t = format!("mips.rs:{line}");
+            if r[0] > 0 {
+                t += &format!(" waited {} times, {:.1} ms in all, {:.1} the longest", r[0], ms(r[1]), ms(r[2]));
+            }
+            if r[3] > 0 {
+                t += &format!("{} held {} times, {:.1} ms in all, {:.1} the longest", if r[0] > 0 { ";" } else { "" }, r[3], ms(r[4]), ms(r[5]));
+            }
+            t
+        })
+        .collect();
+    tracing::info!("mip handles' lock, waits and holds of 2 ms or longer since the last line, by the place that took it: {}", said.join(" | "));
 }
 
 /// Buffers registered and not landed: with none, a request's destination
@@ -2700,6 +2757,7 @@ pub(crate) fn remade(n: u64) {
 /// premises found wrong since the start, when one of the counts moved since
 /// the line last said them.
 pub(crate) fn line(frames: f64) {
+    long_locks_line();
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);

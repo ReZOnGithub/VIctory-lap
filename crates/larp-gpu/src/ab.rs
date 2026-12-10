@@ -82,8 +82,26 @@ pub(crate) fn presented(us: u32) {
             let mean = times.iter().map(|&t| f64::from(t)).sum::<f64>() / times.len() as f64 / 1e3;
             (f64::from(times[times.len() / 2]) / 1e3, mean, times.len())
         };
+        // The long frames, which a mean hardly shows: the 99th percentile, and the frames over
+        // 50 ms and over 80 ms in every 10,000 (the times are sorted by `said`).
+        let tail = |times: &[u32]| {
+            let n = times.len().max(1);
+            let over = |us: u32| (n - times.partition_point(|&t| t <= us).min(n)) as f64 * 1e4 / n as f64;
+            (times.get(n * 99 / 100).map_or(0.0, |&t| f64::from(t) / 1e3), over(50_000), over(80_000))
+        };
         let [clear, set] = &mut halves.times;
         let (clear, set) = (said(clear), said(set));
+        let (clear_tail, set_tail) = (tail(&halves.times[0]), tail(&halves.times[1]));
+        tracing::info!(
+            "A/B long frames over {} halves: word set: 99th percentile {:.1} ms, {:.1} frames in 10,000 over 50 ms, {:.1} over              80 ms; word clear: 99th percentile {:.1} ms, {:.1} over 50 ms, {:.1} over 80 ms",
+            halves.flips,
+            set_tail.0,
+            set_tail.1,
+            set_tail.2,
+            clear_tail.0,
+            clear_tail.1,
+            clear_tail.2,
+        );
         // The pairs' differences (a set half less the clear half after it): their mean and its standard error.
         let pairs: Vec<f64> = halves.means[1].iter().zip(&halves.means[0]).map(|(s, c)| s - c).collect();
         let n = pairs.len() as f64;
